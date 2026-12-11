@@ -13,12 +13,13 @@ Offer alternatives in the text, like `@tinyinvitebot dinner saturday at 7 or sun
 time slot per option. Each slot becomes a button: tap the times you can make (tap again to undo). `I'm out` takes
 you out of every time.
 
-Anyone can add a time with `Suggest a time`. It opens a private chat with the bot, where you pick a day, an hour
-and the minutes. The new time gets the same length as the first one, you are counted in for it, and the group
-message is updated.
+Anyone can add a time with `Suggest a time`: the message's buttons turn into a picker (day, hour, minutes).
+The new time gets the same length as the first one, you are counted in for it, and the usual buttons come back.
 
-With several times, `Save to Google Calendar` also opens the private chat: pick the time you want, and the people
-who are in for that time are added as guests.
+With several times, `Save to Google Calendar` turns the buttons into one calendar link per time. Each link adds
+the people who are in for that time as guests.
+
+Everything happens on the message in the group. While someone is picking, everyone sees the picker buttons.
 
 ## Setup
 

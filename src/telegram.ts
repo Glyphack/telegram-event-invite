@@ -32,9 +32,6 @@ export interface TelegramInlineQuery {
 export interface TelegramCallbackQuery {
   id: string;
   from: TelegramUser;
-  // Set for buttons on a message the bot sent in a chat (the private chat pickers).
-  message?: TelegramMessage;
-  // Set for buttons on a message sent through inline mode (the shared event message).
   inline_message_id?: string;
   data?: string;
 }
@@ -98,12 +95,11 @@ export class TelegramClient {
     });
   }
 
-  // url may only be a t.me/<bot>?start=... link: Telegram then opens the private chat with the bot.
-  async answerCallbackQuery(callbackQueryId: string, text?: string, showAlert?: boolean, url?: string): Promise<void> {
+  async answerCallbackQuery(callbackQueryId: string, text?: string, showAlert?: boolean): Promise<void> {
     await fetch(`${API_BASE}${this.token}/answerCallbackQuery`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ callback_query_id: callbackQueryId, text, show_alert: showAlert, url }),
+      body: JSON.stringify({ callback_query_id: callbackQueryId, text, show_alert: showAlert }),
     });
   }
 
@@ -116,19 +112,6 @@ export class TelegramClient {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ inline_message_id: inlineMessageId, text, reply_markup: replyMarkup }),
-    });
-  }
-
-  async editChatMessage(
-    chatId: number,
-    messageId: number,
-    text: string,
-    replyMarkup?: { inline_keyboard: InlineKeyboardButton[][] },
-  ): Promise<void> {
-    await fetch(`${API_BASE}${this.token}/editMessageText`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ chat_id: chatId, message_id: messageId, text, reply_markup: replyMarkup }),
     });
   }
 

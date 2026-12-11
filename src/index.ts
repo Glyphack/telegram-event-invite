@@ -256,8 +256,7 @@ export class Store {
     return row?.id ?? null;
   }
 
-  // Remembers where the event was posted, so suggestions made in the private chat
-  // can update the shared message.
+  // Remembers which message the event became, so sent events are never cleaned up as drafts.
   async linkInlineMessage(eventId: string, inlineMessageId: string): Promise<void> {
     await this.db
       .prepare("UPDATE OR IGNORE events SET inline_message_id = ? WHERE id = ? AND inline_message_id IS NULL")
@@ -439,18 +438,19 @@ async function parseEventWithAI(ai: Ai, query: string): Promise<{ title: string;
 //   y:<event>:<slot>   I'm in (single-time events)
 //   t:<event>:<slot>   toggle a time (events with several times)
 //   n:<event>          I'm out of every time
-//   s:<event>          suggest a time (opens the private chat)
-//   c:<event>          save to calendar (opens the private chat)
+//   s:<event>          suggest a time: the buttons turn into a day picker
 //   pw:<event>:<day>   picker: show 7 days from <day>
 //   pd:<event>:<day>   picker: day chosen, show hours
 //   ph:<event>:<day>:<HH>      picker: hour chosen, show minutes
 //   pm:<event>:<day>:<HHmm>    picker: time chosen, add it
+//   c:<event>          save to calendar: the buttons turn into one calendar link per time
+//   x:<event>          back to the usual buttons
 // Older messages use y|n:<title>:<start epoch>:<end epoch>:<organizer>.
 
 export type Callback =
   | { action: "legacy"; vote: "y" | "n"; title: string; time: SlotTime; organizerId: number }
   | { action: "y" | "t"; eventId: string; slotId: number }
-  | { action: "n" | "s" | "c"; eventId: string }
+  | { action: "n" | "s" | "c" | "x"; eventId: string }
   | { action: "pw" | "pd"; eventId: string; day: string }
   | { action: "ph"; eventId: string; day: string; hour: number }
   | { action: "pm"; eventId: string; day: string; hour: number; minute: number };
@@ -485,6 +485,7 @@ export function parseCallback(data: string): Callback | null {
     case "n":
     case "s":
     case "c":
+    case "x":
       return parts.length === 2 ? { action, eventId } : null;
     case "pw":
     case "pd":
@@ -586,14 +587,10 @@ export function eventKeyboard(event: EventRecord): Keyboard {
   ];
 }
 
-// One Google Calendar link per time, for the private chat.
+// One Google Calendar link per time, for the calendar choice and the organizer's notice.
 export function calendarKeyboard(event: EventRecord): Keyboard {
   if (event.slots.length === 1) return [[{ text: "Save to Google Calendar", url: slotCalendarUrl(event, event.slots[0]) }]];
   return event.slots.map((slot) => [{ text: `📅 ${slotLabel(slot)}`, url: slotCalendarUrl(event, slot) }]);
-}
-
-export function calendarPickerText(event: EventRecord): string {
-  return `Which time of "${event.title}" do you want in your calendar? The people who are in for that time are added as guests.`;
 }
 
 export function joinedNotice(event: EventRecord, slot: TimeSlot, attendeeName: string): string {
@@ -601,14 +598,12 @@ export function joinedNotice(event: EventRecord, slot: TimeSlot, attendeeName: s
   return `${attendeeName} is in for ${shortDatetime(slot.start)} at your event "${event.title}". Send it out if you're done.`;
 }
 
-export function suggestedNotice(event: EventRecord, slot: SlotTime, suggesterName: string): string {
-  return `${suggesterName} suggested ${formatSlot(slot)} for your event "${event.title}".`;
-}
-
-// --- Time picker (private chat) ---
+// --- Time picker and calendar choice ---
+// Both happen on the event message itself: its buttons turn into the picker for a moment,
+// and a line under the text says what to pick. Everyone in the chat sees the same buttons.
 
 export interface View {
-  text: string;
+  hint: string;
   keyboard: Keyboard;
 }
 
@@ -619,9 +614,8 @@ export function pickerStartDay(event: EventRecord, around?: string, now = Date.n
   return msToDay(Math.max(today, dayToMs(anchor) - 3 * DAY_MS));
 }
 
-function pickerHeader(event: EventRecord): string {
-  const times = event.slots.map((s) => `• ${shortDatetime(s.start)}`).join("\n");
-  return `Suggest a time for "${event.title}".\n\nTimes so far:\n${times}`;
+function cancelButton(event: EventRecord): InlineKeyboardButton {
+  return { text: "✕ Cancel", callback_data: `x:${event.id}` };
 }
 
 export function dayPickerView(event: EventRecord, from: string, now = Date.now()): View {
@@ -638,10 +632,10 @@ export function dayPickerView(event: EventRecord, from: string, now = Date.now()
   if (start > today) nav.push({ text: "◀ Earlier", callback_data: `pw:${event.id}:${msToDay(Math.max(start - 7 * DAY_MS, today))}` });
   nav.push({ text: "Later ▶", callback_data: `pw:${event.id}:${msToDay(start + 7 * DAY_MS)}` });
 
-  const hint = days.some((ms) => taken.has(msToDay(ms))) ? "\nDays with a • already have a time." : "";
+  const marked = days.some((ms) => taken.has(msToDay(ms))) ? " Days with a • already have a time." : "";
   return {
-    text: `${pickerHeader(event)}\n\nPick a day (${shortDay(days[0])} to ${shortDay(days[6])}):${hint}`,
-    keyboard: [buttons.slice(0, 4), buttons.slice(4), nav],
+    hint: `🕒 New time: pick a day (${shortDay(days[0])} to ${shortDay(days[6])}).${marked}`,
+    keyboard: [buttons.slice(0, 4), buttons.slice(4), nav, [cancelButton(event)]],
   };
 }
 
@@ -649,24 +643,26 @@ export function hourPickerView(event: EventRecord, day: string, now = Date.now()
   const hours = Array.from({ length: 24 }, (_, h) => ({ text: `${pad2(h)}:00`, callback_data: `ph:${event.id}:${day}:${pad2(h)}` }));
   const rows: Keyboard = [];
   for (let i = 0; i < hours.length; i += 4) rows.push(hours.slice(i, i + 4));
-  rows.push([{ text: "◀ Other day", callback_data: `pw:${event.id}:${pickerStartDay(event, day, now)}` }]);
-  return { text: `${pickerHeader(event)}\n\nWhat time on ${formatDay(day)}?`, keyboard: rows };
+  rows.push([{ text: "◀ Other day", callback_data: `pw:${event.id}:${pickerStartDay(event, day, now)}` }, cancelButton(event)]);
+  return { hint: `🕒 New time on ${formatDay(day)}: pick the hour.`, keyboard: rows };
 }
 
 export function minutePickerView(event: EventRecord, day: string, hour: number): View {
   const hh = pad2(hour);
   return {
-    text: `${pickerHeader(event)}\n\nWhat time on ${formatDay(day)}?`,
+    hint: `🕒 New time on ${formatDay(day)}: pick the minutes.`,
     keyboard: [
       [0, 15, 30, 45].map((m) => ({ text: `${hh}:${pad2(m)}`, callback_data: `pm:${event.id}:${day}:${hh}${pad2(m)}` })),
-      [{ text: "◀ Other hour", callback_data: `pd:${event.id}:${day}` }],
+      [{ text: "◀ Other hour", callback_data: `pd:${event.id}:${day}` }, cancelButton(event)],
     ],
   };
 }
 
-function suggestMoreKeyboard(event: EventRecord, now = Date.now()): Keyboard {
-  if (event.slots.length >= MAX_SLOTS) return [];
-  return [[{ text: "Suggest another time", callback_data: `pw:${event.id}:${pickerStartDay(event, undefined, now)}` }]];
+export function calendarView(event: EventRecord): View {
+  return {
+    hint: "📅 Pick the time to save. The people who are in for it are added as guests.",
+    keyboard: [...calendarKeyboard(event), [{ text: "◀ Back", callback_data: `x:${event.id}` }]],
+  };
 }
 
 const FULL_TEXT = `This event already has ${MAX_SLOTS} times, the most it can have.`;
@@ -687,13 +683,20 @@ async function userNames(telegram: TelegramClient, ids: number[]): Promise<Names
   return new Map(entries);
 }
 
-// Redraws the shared message: the one that was tapped, or else the one the event was posted as.
-async function refreshEventMessage(telegram: TelegramClient, store: Store, eventId: string, inlineMessageId?: string): Promise<EventRecord | null> {
+// Redraws the event message. With a view, the buttons show that view instead of the usual ones.
+async function refreshEventMessage(
+  telegram: TelegramClient,
+  store: Store,
+  eventId: string,
+  inlineMessageId: string,
+  view?: (event: EventRecord) => View,
+): Promise<EventRecord | null> {
   const event = await store.getEvent(eventId);
-  const target = inlineMessageId ?? event?.inlineMessageId;
-  if (!event || !target) return event;
+  if (!event) return null;
   const names = await userNames(telegram, peopleIn(event));
-  await telegram.editMessageText(target, eventText(event, names), { inline_keyboard: eventKeyboard(event) });
+  const shown = view?.(event);
+  const text = shown ? `${eventText(event, names)}\n\n${shown.hint}` : eventText(event, names);
+  await telegram.editMessageText(inlineMessageId, text, { inline_keyboard: shown ? shown.keyboard : eventKeyboard(event) });
   return event;
 }
 
@@ -737,31 +740,6 @@ async function saveEmail(telegram: TelegramClient, store: Store, chatId: number,
   await telegram.sendMessage(chatId, `Email set to ${email}`);
 }
 
-// /start s_<event>: the private chat side of "Suggest a time".
-async function startSuggest(telegram: TelegramClient, store: Store, chatId: number, eventId: string): Promise<void> {
-  const event = await store.getEvent(eventId);
-  if (!event) {
-    await telegram.sendMessage(chatId, GONE_TEXT);
-    return;
-  }
-  if (event.slots.length >= MAX_SLOTS) {
-    await telegram.sendMessage(chatId, FULL_TEXT);
-    return;
-  }
-  const view = dayPickerView(event, pickerStartDay(event));
-  await telegram.sendMessage(chatId, view.text, { inline_keyboard: view.keyboard });
-}
-
-// /start c_<event>: the private chat side of "Save to Google Calendar" for events with several times.
-async function startCalendar(telegram: TelegramClient, store: Store, chatId: number, eventId: string): Promise<void> {
-  const event = await store.getEvent(eventId);
-  if (!event) {
-    await telegram.sendMessage(chatId, GONE_TEXT);
-    return;
-  }
-  await telegram.sendMessage(chatId, calendarPickerText(event), { inline_keyboard: calendarKeyboard(event) });
-}
-
 async function handleMessage(message: TelegramMessage, telegram: TelegramClient, store: Store): Promise<void> {
   const chatId = message.chat.id;
   const userId = message.from?.id ?? chatId;
@@ -784,14 +762,6 @@ async function handleMessage(message: TelegramMessage, telegram: TelegramClient,
     case "/start":
       if (args === "set_email") {
         await promptForEmail(telegram, chatId);
-        return;
-      }
-      if (args.startsWith("s_")) {
-        await startSuggest(telegram, store, chatId, args.slice(2));
-        return;
-      }
-      if (args.startsWith("c_")) {
-        await startCalendar(telegram, store, chatId, args.slice(2));
         return;
       }
       await telegram.sendMessage(
@@ -909,22 +879,74 @@ async function vote(
   await telegram.answerCallbackQuery(queryId, `You're in${label}!`);
 }
 
-async function handleSharedButton(
-  callback: Exclude<Callback, { action: "legacy" | "pw" | "pd" | "ph" | "pm" }>,
-  event: EventRecord,
-  callbackQuery: TelegramCallbackQuery,
-  inlineMessageId: string,
+// The last picker tap: adds the time, counts the person in for it, and puts the usual buttons back.
+async function suggestTime(
   telegram: TelegramClient,
   store: Store,
+  queryId: string,
+  from: TelegramUser,
+  inlineMessageId: string,
+  event: EventRecord,
+  day: string,
+  hour: number,
+  minute: number,
 ): Promise<void> {
-  const { id: queryId, from } = callbackQuery;
+  const start = msToCompact(dayToMs(day) + (hour * 60 + minute) * 60_000);
+  const isNew = !event.slots.some((s) => s.start === start);
+  if (isNew && event.slots.length >= MAX_SLOTS) {
+    await refreshEventMessage(telegram, store, event.id, inlineMessageId);
+    await telegram.answerCallbackQuery(queryId, FULL_TEXT, true);
+    return;
+  }
+  const time = { start, end: msToCompact(compactToMs(start) + slotDurationMs(event.slots[0])) };
+  const { slotId } = await store.addSlot(event.id, time, from.id);
+  const email = (await store.getUser(from.id))?.email;
+  if (email) await store.addVote(slotId, from.id);
+  await refreshEventMessage(telegram, store, event.id, inlineMessageId);
+
+  const when = shortDatetime(start);
+  if (!email) {
+    await telegram.answerCallbackQuery(queryId, `Added ${when}. Set your email to join it.`, true);
+    return;
+  }
+  await telegram.answerCallbackQuery(queryId, isNew ? `Added ${when}, you're in for it!` : `You're in for ${when}!`);
+}
+
+// Messages sent before time slots existed turn into a stored event on their first tap.
+async function resolveCallback(callback: Callback, inlineMessageId: string, store: Store): Promise<Exclude<Callback, { action: "legacy" }>> {
+  if (callback.action !== "legacy") return callback;
+  const eventId = await store.upgradeLegacyEvent(inlineMessageId, callback.organizerId, callback.title, callback.time);
+  if (callback.vote === "n") return { action: "n", eventId };
+  const event = (await store.getEvent(eventId))!;
+  return { action: "y", eventId, slotId: event.slots[0].id };
+}
+
+async function handleCallbackQuery(callbackQuery: TelegramCallbackQuery, telegram: TelegramClient, store: Store): Promise<void> {
+  const { id: queryId, from, inline_message_id: inlineMessageId, data } = callbackQuery;
+  const parsed = data ? parseCallback(data) : null;
+
+  if (!parsed || !inlineMessageId) {
+    await telegram.answerCallbackQuery(queryId, "Something went wrong.", true);
+    return;
+  }
+
+  const callback = await resolveCallback(parsed, inlineMessageId, store);
+  const event = await store.getEvent(callback.eventId);
+  if (!event) {
+    await telegram.answerCallbackQuery(queryId, GONE_TEXT, true);
+    return;
+  }
   if (!event.inlineMessageId) await store.linkInlineMessage(event.id, inlineMessageId);
+
+  const show = async (view?: (event: EventRecord) => View) => {
+    await refreshEventMessage(telegram, store, event.id, inlineMessageId, view);
+    await telegram.answerCallbackQuery(queryId);
+  };
 
   switch (callback.action) {
     case "y":
     case "t":
-      await vote(telegram, store, queryId, from, inlineMessageId, event, callback.slotId, callback.action === "y" ? "in" : "toggle");
-      return;
+      return vote(telegram, store, queryId, from, inlineMessageId, event, callback.slotId, callback.action === "y" ? "in" : "toggle");
     case "n":
       await store.removeAllVotes(event.id, from.id);
       await refreshEventMessage(telegram, store, event.id, inlineMessageId);
@@ -935,102 +957,26 @@ async function handleSharedButton(
         await telegram.answerCallbackQuery(queryId, FULL_TEXT, true);
         return;
       }
-      await telegram.answerCallbackQuery(queryId, undefined, false, `https://t.me/${BOT_USERNAME}?start=s_${event.id}`);
-      return;
-    case "c":
-      await telegram.answerCallbackQuery(queryId, undefined, false, `https://t.me/${BOT_USERNAME}?start=c_${event.id}`);
-      return;
-  }
-}
-
-async function handlePickerButton(
-  callback: Extract<Callback, { action: "pw" | "pd" | "ph" | "pm" }>,
-  event: EventRecord,
-  callbackQuery: TelegramCallbackQuery,
-  message: TelegramMessage,
-  telegram: TelegramClient,
-  store: Store,
-): Promise<void> {
-  const { id: queryId, from } = callbackQuery;
-  const show = (view: View) => telegram.editChatMessage(message.chat.id, message.message_id, view.text, { inline_keyboard: view.keyboard });
-
-  switch (callback.action) {
-    case "pw":
-      await show(dayPickerView(event, callback.day));
-      break;
-    case "pd":
-      await show(hourPickerView(event, callback.day));
-      break;
-    case "ph":
-      await show(minutePickerView(event, callback.day, callback.hour));
-      break;
-    case "pm": {
-      const start = msToCompact(dayToMs(callback.day) + (callback.hour * 60 + callback.minute) * 60_000);
-      const isNew = !event.slots.some((s) => s.start === start);
-      if (isNew && event.slots.length >= MAX_SLOTS) {
-        await show({ text: FULL_TEXT, keyboard: [] });
-        break;
-      }
-      const time = { start, end: msToCompact(compactToMs(start) + slotDurationMs(event.slots[0])) };
-      const { slotId, added } = await store.addSlot(event.id, time, from.id);
-      const email = (await store.getUser(from.id))?.email;
-      if (email) await store.addVote(slotId, from.id);
-
-      const updated = (await refreshEventMessage(telegram, store, event.id)) ?? event;
-      const slot = updated.slots.find((s) => s.id === slotId) ?? { ...time };
-      const status = added ? `Added ${formatSlot(slot)} to "${event.title}".` : `${formatSlot(slot)} is already on the list for "${event.title}".`;
-      const join = email ? " You're in for it." : "\nSet your email with /set_email so you can join it.";
-      await show({ text: `${status}${join}`, keyboard: suggestMoreKeyboard(updated) });
-      if (added && from.id !== event.organizerId) {
-        await telegram.sendMessage(event.organizerId, suggestedNotice(event, slot, from.first_name));
-      }
-      break;
+      return show((e) => dayPickerView(e, pickerStartDay(e)));
+    case "pw": {
+      const { day } = callback;
+      return show((e) => dayPickerView(e, day));
     }
-  }
-  await telegram.answerCallbackQuery(queryId);
-}
-
-async function handleCallbackQuery(callbackQuery: TelegramCallbackQuery, telegram: TelegramClient, store: Store): Promise<void> {
-  const { id: queryId, inline_message_id: inlineMessageId, message, data } = callbackQuery;
-  const callback = data ? parseCallback(data) : null;
-
-  if (!callback) {
-    await telegram.answerCallbackQuery(queryId, "Something went wrong.", true);
-    return;
-  }
-
-  if (callback.action === "legacy") {
-    if (!inlineMessageId) {
-      await telegram.answerCallbackQuery(queryId, "Something went wrong.", true);
-      return;
+    case "pd": {
+      const { day } = callback;
+      return show((e) => hourPickerView(e, day));
     }
-    const eventId = await store.upgradeLegacyEvent(inlineMessageId, callback.organizerId, callback.title, callback.time);
-    const event = (await store.getEvent(eventId))!;
-    const next = callback.vote === "y" ? { action: "y" as const, eventId, slotId: event.slots[0].id } : { action: "n" as const, eventId };
-    await handleSharedButton(next, event, callbackQuery, inlineMessageId, telegram, store);
-    return;
-  }
-
-  const event = await store.getEvent(callback.eventId);
-  if (!event) {
-    await telegram.answerCallbackQuery(queryId, GONE_TEXT, true);
-    return;
-  }
-
-  switch (callback.action) {
-    case "pw":
-    case "pd":
-    case "ph":
+    case "ph": {
+      const { day, hour } = callback;
+      return show((e) => minutePickerView(e, day, hour));
+    }
     case "pm":
-      if (!message) break;
-      await handlePickerButton(callback, event, callbackQuery, message, telegram, store);
-      return;
-    default:
-      if (!inlineMessageId) break;
-      await handleSharedButton(callback, event, callbackQuery, inlineMessageId, telegram, store);
-      return;
+      return suggestTime(telegram, store, queryId, from, inlineMessageId, event, callback.day, callback.hour, callback.minute);
+    case "c":
+      return show(calendarView);
+    case "x":
+      return show();
   }
-  await telegram.answerCallbackQuery(queryId, "Something went wrong.", true);
 }
 
 export async function handleUpdate(update: TelegramUpdate, telegram: TelegramClient, store: Store, ai: Ai): Promise<void> {

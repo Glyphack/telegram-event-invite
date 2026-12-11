@@ -19,6 +19,7 @@ import {
   dayPickerView,
   hourPickerView,
   minutePickerView,
+  calendarView,
   pickerStartDay,
   handleUpdate,
   type EventRecord,
@@ -156,6 +157,7 @@ describe("parseCallback", () => {
     expect(parseCallback("n:abc123")).toEqual({ action: "n", eventId: "abc123" });
     expect(parseCallback("s:abc123")).toEqual({ action: "s", eventId: "abc123" });
     expect(parseCallback("c:abc123")).toEqual({ action: "c", eventId: "abc123" });
+    expect(parseCallback("x:abc123")).toEqual({ action: "x", eventId: "abc123" });
   });
 
   it("parses the picker buttons", () => {
@@ -178,7 +180,7 @@ describe("parseCallback", () => {
   });
 
   it("rejects malformed data", () => {
-    expect(parseCallback("x:abc")).toBeNull();
+    expect(parseCallback("z:abc")).toBeNull();
     expect(parseCallback("y:abc")).toBeNull();
     expect(parseCallback("t:abc:notanumber")).toBeNull();
     expect(parseCallback("ph:abc:20261219:24")).toBeNull();
@@ -334,6 +336,12 @@ describe("calendar picker", () => {
     expect(kb[1][0].url).toContain("add=c%40d.com");
     expect(kb[1][0].url).not.toContain("a%40b.com");
   });
+
+  it("shows the calendar links on the message with a way back", () => {
+    const view = calendarView(makeEvent([{ ...SAT_7PM }, { ...SUN_8PM }]));
+    expect(view.keyboard).toHaveLength(3);
+    expect(view.keyboard[2]).toEqual([{ text: "◀ Back", callback_data: "x:ev1234567X" }]);
+  });
 });
 
 describe("joined notice", () => {
@@ -363,7 +371,8 @@ describe("time picker", () => {
     expect(days.map((b) => b.text)).toEqual(["Wed 16", "Thu 17", "Fri 18", "Sat 19 •", "Sun 20", "Mon 21", "Tue 22"]);
     expect(days[3].callback_data).toBe("pd:ev1234567X:20261219");
     expect(view.keyboard[2].map((b) => b.callback_data)).toEqual(["pw:ev1234567X:20261211", "pw:ev1234567X:20261223"]);
-    expect(view.text).toContain("Pick a day (Wed 16 Dec to Tue 22 Dec)");
+    expect(view.keyboard[3]).toEqual([{ text: "✕ Cancel", callback_data: "x:ev1234567X" }]);
+    expect(view.hint).toBe("🕒 New time: pick a day (Wed 16 Dec to Tue 22 Dec). Days with a • already have a time.");
   });
 
   it("does not go back before today", () => {
@@ -376,7 +385,8 @@ describe("time picker", () => {
     const hours = hourPickerView(event, "20261220", now);
     expect(hours.keyboard.slice(0, -1).flat()).toHaveLength(24);
     expect(hours.keyboard[4][3]).toEqual({ text: "19:00", callback_data: "ph:ev1234567X:20261220:19" });
-    expect(hours.text).toContain("What time on Sunday the 20th of December 2026?");
+    expect(hours.hint).toBe("🕒 New time on Sunday the 20th of December 2026: pick the hour.");
+    expect(hours.keyboard.at(-1)!.map((b) => b.text)).toEqual(["◀ Other day", "✕ Cancel"]);
     const minutes = minutePickerView(event, "20261220", 19);
     expect(minutes.keyboard[0].map((b) => b.callback_data)).toEqual([
       "pm:ev1234567X:20261220:1900",
@@ -497,7 +507,6 @@ function fakeTelegram() {
     answerInlineQuery: record("answerInlineQuery"),
     answerCallbackQuery: record("answerCallbackQuery"),
     editMessageText: record("editMessageText"),
-    editChatMessage: record("editChatMessage"),
     getChat: async (id: number) => ({ id, type: "private", first_name: NAMES.get(id) ?? `User${id}` }),
     of(method: string) {
       return calls.filter((c) => c.method === method);
@@ -518,16 +527,18 @@ const alice = { id: 10, is_bot: false, first_name: "Alice" };
 const bob = { id: 20, is_bot: false, first_name: "Bob" };
 const carol = { id: 30, is_bot: false, first_name: "Carol" };
 
+const texts = (kb: InlineKeyboardButton[][]) => kb.map((row) => row.map((b) => b.text));
+
 describe("flows", () => {
   let tg: ReturnType<typeof fakeTelegram>;
   const send = (update: Omit<TelegramUpdate, "update_id">, ai = noAi) =>
     handleUpdate({ update_id: 1, ...update }, tg as unknown as TelegramClient, store, ai);
   const tap = (from: typeof alice, data: string, inline_message_id = "shared1") =>
     send({ callback_query: { id: "cb", from, inline_message_id, data } });
-  const tapInChat = (from: typeof alice, data: string) =>
-    send({ callback_query: { id: "cb", from, data, message: { message_id: 55, chat: { id: from.id, type: "private" }, date: 0 } } });
-  const dm = (from: typeof alice, text: string) =>
-    send({ message: { message_id: 1, from, chat: { id: from.id, type: "private" }, date: 0, text } });
+  const lastEdit = () => {
+    const [inlineMessageId, text, markup] = tg.last("editMessageText")!.args;
+    return { inlineMessageId, text: text as string, keyboard: markup.inline_keyboard as InlineKeyboardButton[][] };
+  };
 
   async function createViaInline(times: { start: string; end: string }[]) {
     await send(
@@ -578,9 +589,9 @@ describe("flows", () => {
 
     await tap(bob, `t:${event.id}:${sun.id}`);
     expect(tg.last("answerCallbackQuery")!.args[1]).toBe("You're in for Sun 20 Dec 20:00!");
-    const edit = tg.last("editMessageText")!;
-    expect(edit.args[0]).toBe("shared1");
-    expect(edit.args[1]).toContain("Sunday the 20th of December 2026 20:00 to 21:00\n   ✅ Alice, Bob");
+    const edit = lastEdit();
+    expect(edit.inlineMessageId).toBe("shared1");
+    expect(edit.text).toContain("Sunday the 20th of December 2026 20:00 to 21:00\n   ✅ Alice, Bob");
     const notice = tg.last("sendMessage")!;
     expect(notice.args[0]).toBe(10);
     expect(notice.args[1]).toBe('Bob is in for Sun 20 Dec 20:00 at your event "Dinner". Send it out if you\'re done.');
@@ -613,65 +624,77 @@ describe("flows", () => {
     expect(loaded.slots.map((s) => s.voters.map((v) => v.userId))).toEqual([[10], [10]]);
   });
 
-  it("suggests a new time through the picker in the private chat", async () => {
+  it("suggests a new time with a picker on the message itself", async () => {
     const event = await createViaInline([{ start: "2026-12-19T19:00:00", end: "2026-12-19T21:00:00" }]);
 
     await tap(bob, `s:${event.id}`);
-    expect(tg.last("answerCallbackQuery")!.args).toEqual(["cb", undefined, false, `https://t.me/tinyinvitebot?start=s_${event.id}`]);
+    let edit = lastEdit();
+    expect(edit.inlineMessageId).toBe("shared1");
+    expect(edit.text).toMatch(/^📅 Dinner\n/);
+    expect(edit.text).toContain("🕒 New time: pick a day");
+    expect(edit.keyboard[0][0].callback_data).toMatch(new RegExp(`^pd:${event.id}:\\d{8}$`));
+    expect(edit.keyboard.at(-1)).toEqual([{ text: "✕ Cancel", callback_data: `x:${event.id}` }]);
+    expect(tg.last("answerCallbackQuery")!.args).toEqual(["cb"]);
 
-    await dm(bob, `/start s_${event.id}`);
-    const picker = tg.last("sendMessage")!;
-    expect(picker.args[1]).toContain('Suggest a time for "Dinner"');
-    expect(picker.args[2].inline_keyboard[0][0].callback_data).toMatch(new RegExp(`^pd:${event.id}:\\d{8}$`));
+    await tap(bob, `pd:${event.id}:20261220`);
+    expect(lastEdit().text).toContain("🕒 New time on Sunday the 20th of December 2026: pick the hour.");
 
-    await tapInChat(bob, `pd:${event.id}:20261220`);
-    expect(tg.last("editChatMessage")!.args.slice(0, 2)).toEqual([20, 55]);
-    expect(tg.last("editChatMessage")!.args[2]).toContain("What time on Sunday the 20th of December 2026?");
-
-    await tapInChat(bob, `ph:${event.id}:20261220:18`);
-    expect(tg.last("editChatMessage")!.args[3].inline_keyboard[0].map((b: InlineKeyboardButton) => b.text)).toEqual(["18:00", "18:15", "18:30", "18:45"]);
+    await tap(bob, `ph:${event.id}:20261220:18`);
+    expect(texts(lastEdit().keyboard)[0]).toEqual(["18:00", "18:15", "18:30", "18:45"]);
 
     tg.calls.length = 0;
-    await tapInChat(bob, `pm:${event.id}:20261220:1830`);
+    await tap(bob, `pm:${event.id}:20261220:1830`);
     const loaded = (await store.getEvent(event.id))!;
     expect(loaded.slots).toHaveLength(2);
     // Same length as the first time (two hours), suggested by Bob, and Bob is in for it.
     expect(loaded.slots[1]).toMatchObject({ start: "20261220T183000", end: "20261220T203000", suggestedBy: 20 });
     expect(loaded.slots[1].voters.map((v) => v.userId)).toEqual([20]);
 
-    expect(tg.last("editChatMessage")!.args[2]).toBe('Added Sunday the 20th of December 2026 18:30 to 20:30 to "Dinner". You\'re in for it.');
-    const shared = tg.last("editMessageText")!;
-    expect(shared.args[0]).toBe("shared1");
-    expect(shared.args[1]).toContain("(suggested by Bob)");
-    expect(shared.args[2].inline_keyboard[1][0].text).toBe("Sun 20 Dec 18:30 (1 in)");
-    expect(tg.last("sendMessage")!.args).toEqual([10, 'Bob suggested Sunday the 20th of December 2026 18:30 to 20:30 for your event "Dinner".']);
+    expect(tg.last("answerCallbackQuery")!.args[1]).toBe("Added Sun 20 Dec 18:30, you're in for it!");
+    edit = lastEdit();
+    expect(edit.text).toContain("(suggested by Bob)");
+    expect(edit.text).not.toContain("🕒");
+    expect(edit.keyboard[1][0].text).toBe("Sun 20 Dec 18:30 (1 in)");
+    expect(tg.of("sendMessage")).toHaveLength(0);
+  });
+
+  it("puts the usual buttons back on Cancel", async () => {
+    const event = await createViaInline([{ start: "2026-12-19T19:00:00", end: "2026-12-19T20:00:00" }]);
+    await tap(bob, `s:${event.id}`);
+    await tap(bob, `x:${event.id}`);
+    const edit = lastEdit();
+    expect(edit.text).not.toContain("🕒");
+    expect(texts(edit.keyboard)[0]).toEqual(["I'm in", "I'm out"]);
+    expect((await store.getEvent(event.id))!.slots).toHaveLength(1);
   });
 
   it("adds a suggestion without counting in someone who has no email", async () => {
     const event = await createViaInline([{ start: "2026-12-19T19:00:00", end: "2026-12-19T20:00:00" }]);
-    await tapInChat(carol, `pm:${event.id}:20261219:2000`);
+    await tap(carol, `pm:${event.id}:20261219:2000`);
     const loaded = (await store.getEvent(event.id))!;
     expect(loaded.slots[1].voters).toEqual([]);
-    expect(tg.last("editChatMessage")!.args[2]).toContain("Set your email with /set_email so you can join it.");
+    expect(tg.last("answerCallbackQuery")!.args).toEqual(["cb", "Added Sat 19 Dec 20:00. Set your email to join it.", true]);
   });
 
-  it("says when a suggested time is already there", async () => {
+  it("counts you in when the suggested time is already there", async () => {
     const event = await createViaInline([{ start: "2026-12-19T19:00:00", end: "2026-12-19T20:00:00" }]);
-    await tapInChat(bob, `pm:${event.id}:20261219:1900`);
-    expect((await store.getEvent(event.id))!.slots).toHaveLength(1);
-    expect(tg.last("editChatMessage")!.args[2]).toContain("is already on the list");
-    expect(tg.of("sendMessage")).toHaveLength(0);
+    await tap(bob, `pm:${event.id}:20261219:1900`);
+    const loaded = (await store.getEvent(event.id))!;
+    expect(loaded.slots).toHaveLength(1);
+    expect(loaded.slots[0].voters.map((v) => v.userId)).toEqual([10, 20]);
+    expect(tg.last("answerCallbackQuery")!.args[1]).toBe("You're in for Sat 19 Dec 19:00!");
   });
 
   it("refuses more than the maximum number of times", async () => {
     const times = Array.from({ length: MAX_SLOTS }, (_, i) => ({ start: `2026-12-${10 + i}T19:00:00`, end: `2026-12-${10 + i}T20:00:00` }));
     const event = await createViaInline(times);
-    await tapInChat(bob, `pm:${event.id}:20261230:1900`);
+    await tap(bob, `s:${event.id}`);
+    expect(tg.last("answerCallbackQuery")!.args).toEqual(["cb", `This event already has ${MAX_SLOTS} times, the most it can have.`, true]);
+    await tap(bob, `pm:${event.id}:20261230:1900`);
     expect((await store.getEvent(event.id))!.slots).toHaveLength(MAX_SLOTS);
-    expect(tg.last("editChatMessage")!.args[2]).toContain(`already has ${MAX_SLOTS} times`);
   });
 
-  it("lets you pick which time goes in the calendar", async () => {
+  it("shows one calendar link per time on the message", async () => {
     const event = await createViaInline([
       { start: "2026-12-19T19:00:00", end: "2026-12-19T20:00:00" },
       { start: "2026-12-20T20:00:00", end: "2026-12-20T21:00:00" },
@@ -680,17 +703,14 @@ describe("flows", () => {
     tg.calls.length = 0;
 
     await tap(alice, `c:${event.id}`);
-    expect(tg.last("answerCallbackQuery")!.args[3]).toBe(`https://t.me/tinyinvitebot?start=c_${event.id}`);
-
-    await dm(alice, `/start c_${event.id}`);
-    const [chatId, text, markup] = tg.last("sendMessage")!.args;
-    expect(chatId).toBe(10);
-    expect(text).toContain('Which time of "Dinner"');
-    const [sat, sun] = markup.inline_keyboard.map((row: InlineKeyboardButton[]) => row[0]);
+    const edit = lastEdit();
+    expect(edit.text).toContain("📅 Pick the time to save.");
+    const [sat, sun, back] = edit.keyboard.map((row) => row[0]);
     expect(sat.url).toContain("dates=20261219T190000/20261219T200000");
     expect(sat.url).not.toContain("bob");
     expect(sun.text).toBe("📅 Sun 20 Dec 20:00 (2 in)");
-    expect(decodeURIComponent(sun.url)).toContain("add=alice@test.com,bob@test.com");
+    expect(decodeURIComponent(sun.url!)).toContain("add=alice@test.com,bob@test.com");
+    expect(back).toEqual({ text: "◀ Back", callback_data: `x:${event.id}` });
   });
 
   it("upgrades a message sent before time slots on the first tap", async () => {
@@ -701,10 +721,10 @@ describe("flows", () => {
     expect(event.title).toBe("Dinner");
     expect(event.slots[0]).toMatchObject({ start: "20250101T000000", end: "20250101T020000" });
     expect(event.slots[0].voters.map((v) => v.userId)).toEqual([10, 20]);
-    const edit = tg.last("editMessageText")!;
-    expect(edit.args[0]).toBe("old1");
-    expect(edit.args[1]).toContain("Attendees: Alice, Bob");
-    expect(edit.args[2].inline_keyboard[0][0].callback_data).toBe(`y:${id}:${event.slots[0].id}`);
+    const edit = lastEdit();
+    expect(edit.inlineMessageId).toBe("old1");
+    expect(edit.text).toContain("Attendees: Alice, Bob");
+    expect(edit.keyboard[0][0].callback_data).toBe(`y:${id}:${event.slots[0].id}`);
     expect(tg.last("answerCallbackQuery")!.args[1]).toBe("You're in!");
   });
 
