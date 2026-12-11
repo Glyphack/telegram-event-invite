@@ -7,10 +7,26 @@ In any chat type `@tinyinvitebot describe your event and time`.
 Click on the generated message to send it.
 People can RSVP and you can add it to your calendar with a button. The people who said yes will receive an invite.
 
+### Several possible times
+
+Offer alternatives in the text, like `@tinyinvitebot dinner saturday at 7 or sunday at 8`, and the event gets one
+time slot per option. Each slot becomes a button: tap the times you can make (tap again to undo). `I'm out` takes
+you out of every time.
+
+Anyone can add a time with `Suggest a time`: the message's buttons turn into a picker (day, hour, minutes).
+The new time gets the same length as the first one, you are counted in for it, and the usual buttons come back.
+
+With several times, `Save to Google Calendar` turns the buttons into one calendar link per time. Each link adds
+the people who are in for that time as guests.
+
+Everything happens on the message in the group. While someone is picking, everyone sees the picker buttons.
+
 ## Setup
 
 Create a bot with [BotFather](https://t.me/BotFather).
 Enable inline mode with `/setinline`.
+Enable inline feedback with `/setinlinefeedback` (100%), so the bot learns which group message each event became.
+Without it the bot learns that on the first button tap instead, and drafts nobody sent are deleted after 30 days.
 
 Then create a cloudflare project. Requires a database and access to AI models.
 

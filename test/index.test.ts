@@ -2,23 +2,49 @@ import { env, SELF } from "cloudflare:test";
 import { describe, it, expect, beforeEach } from "vitest";
 import {
   Store,
-  CalendarEvent,
+  MAX_SLOTS,
   formatDatetime,
+  formatSlot,
+  shortDatetime,
   isoToCompact,
   isValidEmail,
   parseModelEvent,
+  toSlotTimes,
+  parseCallback,
+  eventText,
+  eventKeyboard,
+  calendarKeyboard,
+  googleCalendarUrl,
+  joinedNotice,
+  dayPickerView,
+  hourPickerView,
+  minutePickerView,
+  calendarView,
+  pickerStartDay,
+  handleUpdate,
+  type EventRecord,
   type Env,
 } from "../src/index";
+import type { InlineKeyboardButton, TelegramClient, TelegramUpdate } from "../src/telegram";
 
 const testEnv = env as Env;
 const store = new Store(testEnv.DB);
 
+async function clearDb() {
+  await testEnv.DB.exec("DELETE FROM slot_votes");
+  await testEnv.DB.exec("DELETE FROM time_slots");
+  await testEnv.DB.exec("DELETE FROM events");
+  await testEnv.DB.exec("DELETE FROM rsvps");
+  await testEnv.DB.exec("DELETE FROM users");
+}
+
+const SAT_7PM = { start: "20261219T190000", end: "20261219T200000" };
+const SUN_8PM = { start: "20261220T200000", end: "20261220T210000" };
+
 // --- DB tests ---
 
 describe("user operations", () => {
-  beforeEach(async () => {
-    await testEnv.DB.exec("DELETE FROM users");
-  });
+  beforeEach(clearDb);
 
   it("returns null for unknown user", async () => {
     expect(await store.getUser(999)).toBeNull();
@@ -38,118 +64,180 @@ describe("user operations", () => {
   });
 });
 
-describe("RSVP operations", () => {
-  beforeEach(async () => {
-    await testEnv.DB.exec("DELETE FROM rsvps");
-    await testEnv.DB.exec("DELETE FROM users");
+describe("event store", () => {
+  beforeEach(clearDb);
+
+  it("creates an event with its times sorted and the organizer in for each", async () => {
+    const event = await store.createEvent(10, "Dinner", [SUN_8PM, SAT_7PM]);
+    expect(event.title).toBe("Dinner");
+    expect(event.organizerId).toBe(10);
+    expect(event.inlineMessageId).toBeNull();
+    expect(event.slots.map((s) => s.start)).toEqual([SAT_7PM.start, SUN_8PM.start]);
+    expect(event.slots.every((s) => s.suggestedBy === null)).toBe(true);
+    expect(event.slots.map((s) => s.voters.map((v) => v.userId))).toEqual([[10], [10]]);
   });
 
-  it("adds and retrieves RSVPs", async () => {
-    await store.addRsvp("msg1", 10);
-    await store.addRsvp("msg1", 20);
-    const rsvps = await store.getRsvps("msg1");
-    expect(rsvps).toHaveLength(2);
-    expect(rsvps.map((r) => r.userId).sort()).toEqual([10, 20]);
+  it("returns null for an unknown event", async () => {
+    expect(await store.getEvent("nope")).toBeNull();
   });
 
-  it("removes RSVP", async () => {
-    await store.addRsvp("msg1", 10);
-    await store.addRsvp("msg1", 20);
-    await store.removeRsvp("msg1", 10);
-    const rsvps = await store.getRsvps("msg1");
-    expect(rsvps).toHaveLength(1);
-    expect(rsvps[0].userId).toBe(20);
+  it("adds a suggested time once", async () => {
+    const event = await store.createEvent(10, "Dinner", [SAT_7PM]);
+    const first = await store.addSlot(event.id, SUN_8PM, 20);
+    const again = await store.addSlot(event.id, SUN_8PM, 30);
+    expect(first.added).toBe(true);
+    expect(again.added).toBe(false);
+    expect(again.slotId).toBe(first.slotId);
+    const loaded = (await store.getEvent(event.id))!;
+    expect(loaded.slots).toHaveLength(2);
+    expect(loaded.slots[1].suggestedBy).toBe(20);
   });
 
-  it("returns empty for unknown message", async () => {
-    expect(await store.getRsvps("nope")).toEqual([]);
-  });
-
-  it("INSERT OR REPLACE on duplicate", async () => {
-    await store.addRsvp("msg1", 10);
-    await store.addRsvp("msg1", 10);
-    expect(await store.getRsvps("msg1")).toHaveLength(1);
-  });
-
-  it("joins rsvps with users to get emails", async () => {
-    await store.setEmail(10, "a@test.com");
+  it("adds and removes votes, with emails", async () => {
     await store.setEmail(20, "b@test.com");
-    await store.addRsvp("msg1", 10);
-    await store.addRsvp("msg1", 20);
-    await store.addRsvp("msg1", 30); // no email set
-    const emails = await store.getRsvpEmails("msg1");
-    expect(emails.sort()).toEqual(["a@test.com", "b@test.com"]);
+    const event = await store.createEvent(10, "Dinner", [SAT_7PM, SUN_8PM]);
+    const [sat, sun] = event.slots;
+    await store.addVote(sat.id, 20);
+    await store.addVote(sat.id, 20);
+    await store.addVote(sun.id, 20);
+    let loaded = (await store.getEvent(event.id))!;
+    expect(loaded.slots[0].voters).toEqual([
+      { userId: 10, email: null },
+      { userId: 20, email: "b@test.com" },
+    ]);
+    await store.removeVote(sat.id, 20);
+    loaded = (await store.getEvent(event.id))!;
+    expect(loaded.slots[0].voters.map((v) => v.userId)).toEqual([10]);
+    expect(loaded.slots[1].voters.map((v) => v.userId)).toEqual([10, 20]);
+    await store.removeAllVotes(event.id, 20);
+    loaded = (await store.getEvent(event.id))!;
+    expect(loaded.slots[1].voters.map((v) => v.userId)).toEqual([10]);
   });
 
-  it("returns empty emails when no RSVPs", async () => {
-    expect(await store.getRsvpEmails("none")).toEqual([]);
+  it("links the inline message only once", async () => {
+    const event = await store.createEvent(10, "Dinner", [SAT_7PM]);
+    await store.linkInlineMessage(event.id, "msg1");
+    await store.linkInlineMessage(event.id, "msg2");
+    expect((await store.getEvent(event.id))!.inlineMessageId).toBe("msg1");
+    expect(await store.getEventIdByInlineMessage("msg1")).toBe(event.id);
+  });
+
+  it("deletes old unsent drafts with their times and votes", async () => {
+    const sent = await store.createEvent(10, "Sent", [SAT_7PM]);
+    const draft = await store.createEvent(10, "Draft", [SAT_7PM]);
+    const fresh = await store.createEvent(10, "Fresh", [SAT_7PM]);
+    await store.linkInlineMessage(sent.id, "msg1");
+    await testEnv.DB.prepare("UPDATE events SET created_at = datetime('now', '-31 days') WHERE id IN (?, ?)").bind(sent.id, draft.id).run();
+    await store.deleteStaleDrafts();
+    expect(await store.getEvent(sent.id)).not.toBeNull();
+    expect(await store.getEvent(fresh.id)).not.toBeNull();
+    expect(await store.getEvent(draft.id)).toBeNull();
+    const orphans = await testEnv.DB.prepare("SELECT COUNT(*) AS n FROM time_slots WHERE event_id = ?").bind(draft.id).first<{ n: number }>();
+    expect(orphans?.n).toBe(0);
+  });
+
+  it("turns an old message and its RSVPs into an event", async () => {
+    await testEnv.DB.exec("INSERT INTO rsvps (inline_message_id, user_id) VALUES ('old1', 10), ('old1', 20), ('other', 30)");
+    const id = await store.upgradeLegacyEvent("old1", 10, "Dinner", SAT_7PM);
+    expect(await store.upgradeLegacyEvent("old1", 10, "Dinner", SAT_7PM)).toBe(id);
+    const event = (await store.getEvent(id))!;
+    expect(event.inlineMessageId).toBe("old1");
+    expect(event.slots).toHaveLength(1);
+    expect(event.slots[0].start).toBe(SAT_7PM.start);
+    expect(event.slots[0].voters.map((v) => v.userId).sort()).toEqual([10, 20]);
   });
 });
 
-// --- Callback data encoding ---
+// --- Callback data ---
 
-describe("callback data encoding", () => {
-  it("round-trips", () => {
-    const event = new CalendarEvent("Dinner", "20250101T000000", "20250101T020000");
-    const encoded = event.callbackData("y", 123456789);
-    const decoded = CalendarEvent.fromCallback(encoded);
-    expect(decoded.action).toBe("y");
-    expect(decoded.organizerId).toBe(123456789);
-    expect(decoded.event.title).toBe("Dinner");
-    expect(decoded.event.start).toBe("20250101T000000");
-    expect(decoded.event.end).toBe("20250101T020000");
+describe("parseCallback", () => {
+  it("parses the event buttons", () => {
+    expect(parseCallback("y:abc123:7")).toEqual({ action: "y", eventId: "abc123", slotId: 7 });
+    expect(parseCallback("t:abc123:7")).toEqual({ action: "t", eventId: "abc123", slotId: 7 });
+    expect(parseCallback("n:abc123")).toEqual({ action: "n", eventId: "abc123" });
+    expect(parseCallback("s:abc123")).toEqual({ action: "s", eventId: "abc123" });
+    expect(parseCallback("c:abc123")).toEqual({ action: "c", eventId: "abc123" });
+    expect(parseCallback("x:abc123")).toEqual({ action: "x", eventId: "abc123" });
   });
 
-  it("truncates long titles to fit 64 bytes", () => {
-    const event = new CalendarEvent("A".repeat(50), "20250101T000000", "20250101T020000");
-    const encoded = event.callbackData("y", 123456789);
-    expect(new TextEncoder().encode(encoded).length).toBeLessThanOrEqual(64);
-    const decoded = CalendarEvent.fromCallback(encoded);
-    expect(decoded.action).toBe("y");
-    expect(decoded.event.start).toBe("20250101T000000");
+  it("parses the picker buttons", () => {
+    expect(parseCallback("pw:abc:20261219")).toEqual({ action: "pw", eventId: "abc", day: "20261219" });
+    expect(parseCallback("pd:abc:20261219")).toEqual({ action: "pd", eventId: "abc", day: "20261219" });
+    expect(parseCallback("ph:abc:20261219:19")).toEqual({ action: "ph", eventId: "abc", day: "20261219", hour: 19 });
+    expect(parseCallback("pm:abc:20261219:1930")).toEqual({ action: "pm", eventId: "abc", day: "20261219", hour: 19, minute: 30 });
   });
 
-  it("handles title with colons", () => {
-    const event = new CalendarEvent("A:B", "19700101T000140", "19700101T000320");
-    const encoded = event.callbackData("y", 1);
-    const decoded = CalendarEvent.fromCallback(encoded);
-    expect(decoded.event.title).toBe("A:B");
-    expect(decoded.event.start).toBe("19700101T000140");
-    expect(decoded.event.end).toBe("19700101T000320");
-    expect(decoded.organizerId).toBe(1);
+  it("parses buttons of messages sent before time slots", () => {
+    expect(parseCallback("y:A:B:100:200:1")).toEqual({
+      action: "legacy",
+      vote: "y",
+      title: "A:B",
+      time: { start: "19700101T000140", end: "19700101T000320" },
+      organizerId: 1,
+    });
+    const old = parseCallback("n:Dinner:1735689600:1735696800:10");
+    expect(old).toMatchObject({ action: "legacy", vote: "n", title: "Dinner", organizerId: 10 });
   });
 
-  it("throws when the times alone exceed 64 bytes", () => {
-    const event = new CalendarEvent("x", "20250101T000000", "20250101T020000");
-    expect(() => event.callbackData("a".repeat(64), 123456789)).toThrow();
+  it("rejects malformed data", () => {
+    expect(parseCallback("z:abc")).toBeNull();
+    expect(parseCallback("y:abc")).toBeNull();
+    expect(parseCallback("t:abc:notanumber")).toBeNull();
+    expect(parseCallback("ph:abc:20261219:24")).toBeNull();
+    expect(parseCallback("pm:abc:20261219:1260")).toBeNull();
+    expect(parseCallback("pd:abc:2026")).toBeNull();
+    expect(parseCallback("n:bad id!")).toBeNull();
   });
 });
 
-// --- Helpers ---
+// --- Rendering ---
+
+function makeEvent(slots: { start: string; end: string; voters?: [number, string | null][]; suggestedBy?: number }[]): EventRecord {
+  return {
+    id: "ev1234567X",
+    organizerId: 10,
+    title: "Dinner",
+    inlineMessageId: null,
+    slots: slots.map((s, i) => ({
+      id: i + 1,
+      start: s.start,
+      end: s.end,
+      suggestedBy: s.suggestedBy ?? null,
+      voters: (s.voters ?? []).map(([userId, email]) => ({ userId, email })),
+    })),
+  };
+}
+
+const NAMES = new Map([
+  [10, "Alice"],
+  [20, "Bob"],
+  [30, "Carol"],
+]);
+
+function allButtons(kb: InlineKeyboardButton[][]): InlineKeyboardButton[] {
+  return kb.flat();
+}
 
 describe("googleCalendarUrl", () => {
   it("builds URL with no emails", () => {
-    const event = new CalendarEvent("Dinner", "20250101T190000Z", "20250101T210000Z");
-    const url = event.googleCalendarUrl([]);
+    const url = googleCalendarUrl("Dinner", { start: "20250101T190000Z", end: "20250101T210000Z" }, []);
     expect(url).toContain("text=Dinner");
     expect(url).toContain("dates=20250101T190000/20250101T210000");
     expect(url).not.toContain("add=");
   });
 
   it("builds URL with one email", () => {
-    const event = new CalendarEvent("Dinner", "20250101T190000Z", "20250101T210000Z");
-    const url = event.googleCalendarUrl(["a@b.com"]);
+    const url = googleCalendarUrl("Dinner", SAT_7PM, ["a@b.com"]);
     expect(url).toContain("add=a%40b.com");
   });
 
   it("builds URL with multiple emails", () => {
-    const event = new CalendarEvent("Dinner", "20250101T190000Z", "20250101T210000Z");
-    const url = event.googleCalendarUrl(["a@b.com", "c@d.com"]);
+    const url = googleCalendarUrl("Dinner", SAT_7PM, ["a@b.com", "c@d.com"]);
     expect(decodeURIComponent(url)).toContain("a@b.com,c@d.com");
   });
 });
 
-describe("formatDatetime", () => {
+describe("datetime formatting", () => {
   it("formats compact datetime", () => {
     expect(formatDatetime("20250101T190000Z")).toBe("Wednesday the 1st of January 2025 19:00");
   });
@@ -162,52 +250,150 @@ describe("formatDatetime", () => {
     expect(formatDatetime("20250122T100000Z")).toContain("22nd");
     expect(formatDatetime("20250123T100000Z")).toContain("23rd");
   });
+
+  it("formats a time slot on one day and across days", () => {
+    expect(formatSlot(SAT_7PM)).toBe("Saturday the 19th of December 2026 19:00 to 20:00");
+    expect(formatSlot({ start: "20261219T230000", end: "20261220T010000" })).toBe(
+      "Saturday the 19th of December 2026 23:00 to Sunday the 20th of December 2026 01:00"
+    );
+  });
+
+  it("formats a short datetime for buttons", () => {
+    expect(shortDatetime("20261219T190000")).toBe("Sat 19 Dec 19:00");
+  });
 });
 
 describe("event message", () => {
-  it("shows no RSVPs when empty", () => {
-    const event = new CalendarEvent("Dinner", "20250101T190000Z", "20250101T210000Z");
-    const msg = event.message([]);
-    expect(msg).toContain("No RSVPs yet");
+  it("shows a single time like before", () => {
+    const msg = eventText(makeEvent([{ ...SAT_7PM }]), NAMES);
     expect(msg).toContain("Dinner");
-    expect(msg).toContain("Wednesday the 1st of January 2025 19:00");
+    expect(msg).toContain("Saturday the 19th of December 2026 19:00 to 20:00");
+    expect(msg).toContain("No RSVPs yet");
   });
 
-  it("shows attendee names", () => {
-    const event = new CalendarEvent("Dinner", "20250101T190000Z", "20250101T210000Z");
-    const msg = event.message(["Alice", "Bob"]);
-    expect(msg).toContain("Alice, Bob");
+  it("shows attendee names, organizer first", () => {
+    const msg = eventText(makeEvent([{ ...SAT_7PM, voters: [[20, null], [10, null]] }]), NAMES);
+    expect(msg).toContain("Attendees: Alice, Bob");
     expect(msg).not.toContain("No RSVPs yet");
+  });
+
+  it("lists every time with who can make it", () => {
+    const event = makeEvent([
+      { ...SAT_7PM, voters: [[10, null], [20, null]] },
+      { ...SUN_8PM, suggestedBy: 30 },
+    ]);
+    const msg = eventText(event, NAMES);
+    expect(msg).toContain("Saturday the 19th of December 2026 19:00 to 20:00\n   ✅ Alice, Bob");
+    expect(msg).toContain("Sunday the 20th of December 2026 20:00 to 21:00 (suggested by Carol)\n   No one yet");
+    expect(msg).toContain("Attendees: Alice, Bob");
   });
 });
 
 describe("event keyboard", () => {
-  it("creates keyboard with four buttons", () => {
-    const event = new CalendarEvent("Dinner", "20250101T000000Z", "20250101T020000Z");
-    const kb = event.keyboard(123);
+  it("keeps I'm in / I'm out for a single time", () => {
+    const kb = eventKeyboard(makeEvent([{ ...SAT_7PM, voters: [[10, "a@b.com"]] }]));
+    expect(kb[0].map((b) => b.text)).toEqual(["I'm in", "I'm out"]);
+    expect(kb[0][0].callback_data).toBe("y:ev1234567X:1");
+    expect(kb[0][1].callback_data).toBe("n:ev1234567X");
+    expect(kb[1][0]).toEqual({ text: "Suggest another time", callback_data: "s:ev1234567X" });
+    expect(kb[2][0].text).toBe("Save to Google Calendar");
+    expect(kb[2][0].url).toContain("add=a%40b.com");
+    expect(kb[2][1]).toEqual({ text: "Set your email", url: "https://t.me/tinyinvitebot?start=set_email" });
+  });
+
+  it("has one toggle button per time when there are several", () => {
+    const kb = eventKeyboard(makeEvent([{ ...SAT_7PM, voters: [[10, null], [20, null]] }, { ...SUN_8PM }]));
+    expect(kb[0]).toEqual([{ text: "Sat 19 Dec 19:00 (2 in)", callback_data: "t:ev1234567X:1" }]);
+    expect(kb[1]).toEqual([{ text: "Sun 20 Dec 20:00", callback_data: "t:ev1234567X:2" }]);
+    expect(kb[2].map((b) => b.text)).toEqual(["I'm out", "Suggest a time"]);
+    expect(kb[3][0]).toEqual({ text: "Save to Google Calendar", callback_data: "c:ev1234567X" });
+  });
+
+  it("hides Suggest when the event is full", () => {
+    const slots = Array.from({ length: MAX_SLOTS }, (_, i) => ({ start: `202612${10 + i}T190000`, end: `202612${10 + i}T200000` }));
+    const texts = allButtons(eventKeyboard(makeEvent(slots))).map((b) => b.text);
+    expect(texts).not.toContain("Suggest a time");
+  });
+
+  it("keeps every callback within Telegram's 64 bytes", () => {
+    const event = makeEvent([{ ...SAT_7PM }, { ...SUN_8PM }]);
+    event.slots[1].id = 2_147_483_647;
+    const views = [eventKeyboard(event), dayPickerView(event, "20261219").keyboard, hourPickerView(event, "20261219").keyboard, minutePickerView(event, "20261219", 23).keyboard];
+    for (const b of views.flatMap(allButtons)) {
+      if (b.callback_data) expect(new TextEncoder().encode(b.callback_data).length).toBeLessThanOrEqual(64);
+    }
+  });
+});
+
+describe("calendar picker", () => {
+  it("links each time with the emails of the people in for it", () => {
+    const kb = calendarKeyboard(makeEvent([{ ...SAT_7PM, voters: [[10, "a@b.com"], [20, null]] }, { ...SUN_8PM, voters: [[30, "c@d.com"]] }]));
     expect(kb).toHaveLength(2);
-    expect(kb[0]).toHaveLength(2);
-    expect(kb[0][0].text).toBe("I'm in");
-    expect(kb[0][0].callback_data).toBeDefined();
-    expect(kb[0][1].text).toBe("I'm out");
-    expect(kb[1][0].text).toBe("Save to Google Calendar");
-    expect(kb[1][0].url).toContain("calendar.google.com");
-    expect(kb[1][1].text).toBe("Set your email");
-    expect(kb[1][1].url).toBe("https://t.me/tinyinvitebot?start=set_email");
+    expect(kb[0][0].text).toBe("📅 Sat 19 Dec 19:00 (2 in)");
+    expect(kb[0][0].url).toContain("dates=20261219T190000/20261219T200000");
+    expect(kb[0][0].url).toContain("add=a%40b.com");
+    expect(kb[1][0].url).toContain("dates=20261220T200000/20261220T210000");
+    expect(kb[1][0].url).toContain("add=c%40d.com");
+    expect(kb[1][0].url).not.toContain("a%40b.com");
+  });
+
+  it("shows the calendar links on the message with a way back", () => {
+    const view = calendarView(makeEvent([{ ...SAT_7PM }, { ...SUN_8PM }]));
+    expect(view.keyboard).toHaveLength(3);
+    expect(view.keyboard[2]).toEqual([{ text: "◀ Back", callback_data: "x:ev1234567X" }]);
   });
 });
 
 describe("joined notice", () => {
   it("names the attendee and the event", () => {
-    const event = new CalendarEvent("Dinner", "20250101T000000Z", "20250101T020000Z");
-    expect(event.joinedNotice("Alice")).toBe('Alice has joined your event "Dinner". Send it out if you\'re done.');
+    const event = makeEvent([{ ...SAT_7PM }]);
+    expect(joinedNotice(event, event.slots[0], "Alice")).toBe('Alice has joined your event "Dinner". Send it out if you\'re done.');
   });
 
-  it("builds a calendar button with the attendee emails", () => {
-    const event = new CalendarEvent("Dinner", "20250101T000000Z", "20250101T020000Z");
-    const button = event.calendarButton(["a@b.com"]);
-    expect(button.text).toBe("Save to Google Calendar");
-    expect(button.url).toContain("add=a%40b.com");
+  it("names the time when there are several", () => {
+    const event = makeEvent([{ ...SAT_7PM }, { ...SUN_8PM }]);
+    expect(joinedNotice(event, event.slots[1], "Bob")).toBe('Bob is in for Sun 20 Dec 20:00 at your event "Dinner". Send it out if you\'re done.');
+  });
+});
+
+describe("time picker", () => {
+  const now = Date.UTC(2026, 11, 11, 12); // Friday 11 December 2026
+  const event = makeEvent([{ ...SAT_7PM }]);
+
+  it("starts three days before the event, not before today", () => {
+    expect(pickerStartDay(event, undefined, now)).toBe("20261216");
+    expect(pickerStartDay(makeEvent([{ start: "20261212T100000", end: "20261212T110000" }]), undefined, now)).toBe("20261211");
+  });
+
+  it("shows seven days and marks the ones that already have a time", () => {
+    const view = dayPickerView(event, "20261216", now);
+    const days = [...view.keyboard[0], ...view.keyboard[1]];
+    expect(days.map((b) => b.text)).toEqual(["Wed 16", "Thu 17", "Fri 18", "Sat 19 •", "Sun 20", "Mon 21", "Tue 22"]);
+    expect(days[3].callback_data).toBe("pd:ev1234567X:20261219");
+    expect(view.keyboard[2].map((b) => b.callback_data)).toEqual(["pw:ev1234567X:20261211", "pw:ev1234567X:20261223"]);
+    expect(view.keyboard[3]).toEqual([{ text: "✕ Cancel", callback_data: "x:ev1234567X" }]);
+    expect(view.hint).toBe("🕒 New time: pick a day (Wed 16 Dec to Tue 22 Dec). Days with a • already have a time.");
+  });
+
+  it("does not go back before today", () => {
+    const view = dayPickerView(event, "20261201", now);
+    expect(view.keyboard[0][0].callback_data).toBe("pd:ev1234567X:20261211");
+    expect(view.keyboard[2].map((b) => b.text)).toEqual(["Later ▶"]);
+  });
+
+  it("offers every hour, then quarter hours", () => {
+    const hours = hourPickerView(event, "20261220", now);
+    expect(hours.keyboard.slice(0, -1).flat()).toHaveLength(24);
+    expect(hours.keyboard[4][3]).toEqual({ text: "19:00", callback_data: "ph:ev1234567X:20261220:19" });
+    expect(hours.hint).toBe("🕒 New time on Sunday the 20th of December 2026: pick the hour.");
+    expect(hours.keyboard.at(-1)!.map((b) => b.text)).toEqual(["◀ Other day", "✕ Cancel"]);
+    const minutes = minutePickerView(event, "20261220", 19);
+    expect(minutes.keyboard[0].map((b) => b.callback_data)).toEqual([
+      "pm:ev1234567X:20261220:1900",
+      "pm:ev1234567X:20261220:1915",
+      "pm:ev1234567X:20261220:1930",
+      "pm:ev1234567X:20261220:1945",
+    ]);
   });
 });
 
@@ -248,22 +434,303 @@ describe("isoToCompact", () => {
 });
 
 describe("parseModelEvent", () => {
-  it("extracts the event JSON from a plain response", () => {
+  it("reads several times", () => {
+    const parsed = parseModelEvent(
+      '{"title":"Drinks","times":[{"start":"2026-12-18T18:00:00","end":"2026-12-18T19:00:00"},{"start":"2026-12-18T19:00:00"}]}'
+    );
+    expect(parsed.title).toBe("Drinks");
+    expect(parsed.times).toEqual([
+      { start: "2026-12-18T18:00:00", end: "2026-12-18T19:00:00" },
+      { start: "2026-12-18T19:00:00", end: "" },
+    ]);
+  });
+
+  it("still reads a single top-level start and end", () => {
     const parsed = parseModelEvent('{"title":"Lunch","start":"2026-06-16T12:00:00","end":"2026-06-16T13:00:00"}');
     expect(parsed.title).toBe("Lunch");
-    expect(parsed.start).toBe("2026-06-16T12:00:00");
-    expect(parsed.end).toBe("2026-06-16T13:00:00");
+    expect(parsed.times).toEqual([{ start: "2026-06-16T12:00:00", end: "2026-06-16T13:00:00" }]);
   });
 
   it("ignores reasoning and prose around the JSON", () => {
-    const raw = '<think>the user means tomorrow noon</think>\nHere you go:\n{"title":"Climb","start":"2026-06-17T12:00:00","end":"2026-06-17T13:00:00"}';
+    const raw = '<think>the user means tomorrow noon</think>\nHere you go:\n{"title":"Climb","times":[{"start":"2026-06-17T12:00:00","end":"2026-06-17T13:00:00"}]}';
     const parsed = parseModelEvent(raw);
     expect(parsed.title).toBe("Climb");
-    expect(parsed.start).toBe("2026-06-17T12:00:00");
+    expect(parsed.times[0].start).toBe("2026-06-17T12:00:00");
   });
 
   it("throws when no start is present", () => {
     expect(() => parseModelEvent('{"title":"x"}')).toThrow();
+    expect(() => parseModelEvent('{"title":"x","times":[]}')).toThrow();
+  });
+});
+
+describe("toSlotTimes", () => {
+  it("sorts, removes duplicates and fills missing ends", () => {
+    expect(
+      toSlotTimes([
+        { start: "2026-12-18T19:00:00", end: "" },
+        { start: "2026-12-18T18:00:00", end: "2026-12-18T20:00:00" },
+        { start: "2026-12-18T19:00:00", end: "2026-12-18T22:00:00" },
+        { start: "garbage", end: "" },
+      ])
+    ).toEqual([
+      { start: "20261218T180000", end: "20261218T200000" },
+      { start: "20261218T190000", end: "20261218T200000" },
+    ]);
+  });
+
+  it("fixes an end that is not after the start", () => {
+    expect(toSlotTimes([{ start: "2026-12-18T19:00:00", end: "2026-12-18T18:00:00" }])).toEqual([
+      { start: "20261218T190000", end: "20261218T200000" },
+    ]);
+  });
+
+  it("throws when nothing is usable", () => {
+    expect(() => toSlotTimes([{ start: "nope", end: "" }])).toThrow();
+  });
+});
+
+// --- Flows through handleUpdate, with a fake Telegram and a fake AI ---
+
+type Call = { method: string; args: any[] };
+
+function fakeTelegram() {
+  const calls: Call[] = [];
+  const record =
+    (method: string) =>
+    async (...args: any[]) => {
+      calls.push({ method, args });
+    };
+  const telegram = {
+    calls,
+    sendMessage: record("sendMessage"),
+    answerInlineQuery: record("answerInlineQuery"),
+    answerCallbackQuery: record("answerCallbackQuery"),
+    editMessageText: record("editMessageText"),
+    getChat: async (id: number) => ({ id, type: "private", first_name: NAMES.get(id) ?? `User${id}` }),
+    of(method: string) {
+      return calls.filter((c) => c.method === method);
+    },
+    last(method: string) {
+      return this.of(method).at(-1);
+    },
+  };
+  return telegram;
+}
+
+function fakeAi(json: object): Ai {
+  return { run: async () => ({ choices: [{ message: { content: JSON.stringify(json) } }] }) } as unknown as Ai;
+}
+
+const noAi = fakeAi({});
+const alice = { id: 10, is_bot: false, first_name: "Alice" };
+const bob = { id: 20, is_bot: false, first_name: "Bob" };
+const carol = { id: 30, is_bot: false, first_name: "Carol" };
+
+const texts = (kb: InlineKeyboardButton[][]) => kb.map((row) => row.map((b) => b.text));
+
+describe("flows", () => {
+  let tg: ReturnType<typeof fakeTelegram>;
+  const send = (update: Omit<TelegramUpdate, "update_id">, ai = noAi) =>
+    handleUpdate({ update_id: 1, ...update }, tg as unknown as TelegramClient, store, ai);
+  const tap = (from: typeof alice, data: string, inline_message_id = "shared1") =>
+    send({ callback_query: { id: "cb", from, inline_message_id, data } });
+  const lastEdit = () => {
+    const [inlineMessageId, text, markup] = tg.last("editMessageText")!.args;
+    return { inlineMessageId, text: text as string, keyboard: markup.inline_keyboard as InlineKeyboardButton[][] };
+  };
+
+  async function createViaInline(times: { start: string; end: string }[]) {
+    await send(
+      { inline_query: { id: "q1", from: alice, query: "dinner sat 7 or sun 8", offset: "" } },
+      fakeAi({ title: "Dinner", times }),
+    );
+    const result = tg.last("answerInlineQuery")!.args[1][0];
+    await send({ chosen_inline_result: { result_id: result.id, from: alice, inline_message_id: "shared1", query: "" } });
+    tg.calls.length = 0;
+    return (await store.getEvent(result.id))!;
+  }
+
+  beforeEach(async () => {
+    await clearDb();
+    tg = fakeTelegram();
+    await store.setEmail(10, "alice@test.com");
+    await store.setEmail(20, "bob@test.com");
+  });
+
+  it("creates an event with every time the text offers", async () => {
+    await send(
+      { inline_query: { id: "q1", from: alice, query: "dinner sat 7 or sun 8", offset: "" } },
+      fakeAi({
+        title: "Dinner",
+        times: [
+          { start: "2026-12-19T19:00:00", end: "2026-12-19T20:00:00" },
+          { start: "2026-12-20T20:00:00", end: "2026-12-20T21:00:00" },
+        ],
+      }),
+    );
+    const result = tg.last("answerInlineQuery")!.args[1][0];
+    expect(result.description).toBe("Sat 19 Dec 19:00 or Sun 20 Dec 20:00");
+    expect(result.input_message_content.message_text).toContain("Which times work?");
+    expect(result.reply_markup.inline_keyboard[0][0]).toEqual({ text: "Sat 19 Dec 19:00 (1 in)", callback_data: expect.stringMatching(/^t:/) });
+
+    const event = (await store.getEvent(result.id))!;
+    expect(event.slots).toHaveLength(2);
+    await send({ chosen_inline_result: { result_id: result.id, from: alice, inline_message_id: "shared1", query: "" } });
+    expect((await store.getEvent(result.id))!.inlineMessageId).toBe("shared1");
+  });
+
+  it("toggles a time on and off and tells the organizer", async () => {
+    const event = await createViaInline([
+      { start: "2026-12-19T19:00:00", end: "2026-12-19T20:00:00" },
+      { start: "2026-12-20T20:00:00", end: "2026-12-20T21:00:00" },
+    ]);
+    const sun = event.slots[1];
+
+    await tap(bob, `t:${event.id}:${sun.id}`);
+    expect(tg.last("answerCallbackQuery")!.args[1]).toBe("You're in for Sun 20 Dec 20:00!");
+    const edit = lastEdit();
+    expect(edit.inlineMessageId).toBe("shared1");
+    expect(edit.text).toContain("Sunday the 20th of December 2026 20:00 to 21:00\n   ✅ Alice, Bob");
+    const notice = tg.last("sendMessage")!;
+    expect(notice.args[0]).toBe(10);
+    expect(notice.args[1]).toBe('Bob is in for Sun 20 Dec 20:00 at your event "Dinner". Send it out if you\'re done.');
+    expect(notice.args[2].inline_keyboard[1][0].url).toContain("bob%40test.com");
+
+    tg.calls.length = 0;
+    await tap(bob, `t:${event.id}:${sun.id}`);
+    expect(tg.last("answerCallbackQuery")!.args[1]).toBe("You're out for Sun 20 Dec 20:00");
+    expect(tg.of("sendMessage")).toHaveLength(0);
+    expect((await store.getEvent(event.id))!.slots[1].voters.map((v) => v.userId)).toEqual([10]);
+  });
+
+  it("asks for an email before counting someone in", async () => {
+    const event = await createViaInline([{ start: "2026-12-19T19:00:00", end: "2026-12-19T20:00:00" }]);
+    await tap(carol, `y:${event.id}:${event.slots[0].id}`);
+    expect(tg.last("answerCallbackQuery")!.args).toEqual(["cb", 'Please set your email first! Tap "Set email" below to DM me.', true]);
+    expect((await store.getEvent(event.id))!.slots[0].voters).toHaveLength(1);
+  });
+
+  it("takes someone out of every time with I'm out", async () => {
+    const event = await createViaInline([
+      { start: "2026-12-19T19:00:00", end: "2026-12-19T20:00:00" },
+      { start: "2026-12-20T20:00:00", end: "2026-12-20T21:00:00" },
+    ]);
+    await tap(bob, `t:${event.id}:${event.slots[0].id}`);
+    await tap(bob, `t:${event.id}:${event.slots[1].id}`);
+    await tap(bob, `n:${event.id}`);
+    expect(tg.last("answerCallbackQuery")!.args[1]).toBe("You're out");
+    const loaded = (await store.getEvent(event.id))!;
+    expect(loaded.slots.map((s) => s.voters.map((v) => v.userId))).toEqual([[10], [10]]);
+  });
+
+  it("suggests a new time with a picker on the message itself", async () => {
+    const event = await createViaInline([{ start: "2026-12-19T19:00:00", end: "2026-12-19T21:00:00" }]);
+
+    await tap(bob, `s:${event.id}`);
+    let edit = lastEdit();
+    expect(edit.inlineMessageId).toBe("shared1");
+    expect(edit.text).toMatch(/^📅 Dinner\n/);
+    expect(edit.text).toContain("🕒 New time: pick a day");
+    expect(edit.keyboard[0][0].callback_data).toMatch(new RegExp(`^pd:${event.id}:\\d{8}$`));
+    expect(edit.keyboard.at(-1)).toEqual([{ text: "✕ Cancel", callback_data: `x:${event.id}` }]);
+    expect(tg.last("answerCallbackQuery")!.args).toEqual(["cb"]);
+
+    await tap(bob, `pd:${event.id}:20261220`);
+    expect(lastEdit().text).toContain("🕒 New time on Sunday the 20th of December 2026: pick the hour.");
+
+    await tap(bob, `ph:${event.id}:20261220:18`);
+    expect(texts(lastEdit().keyboard)[0]).toEqual(["18:00", "18:15", "18:30", "18:45"]);
+
+    tg.calls.length = 0;
+    await tap(bob, `pm:${event.id}:20261220:1830`);
+    const loaded = (await store.getEvent(event.id))!;
+    expect(loaded.slots).toHaveLength(2);
+    // Same length as the first time (two hours), suggested by Bob, and Bob is in for it.
+    expect(loaded.slots[1]).toMatchObject({ start: "20261220T183000", end: "20261220T203000", suggestedBy: 20 });
+    expect(loaded.slots[1].voters.map((v) => v.userId)).toEqual([20]);
+
+    expect(tg.last("answerCallbackQuery")!.args[1]).toBe("Added Sun 20 Dec 18:30, you're in for it!");
+    edit = lastEdit();
+    expect(edit.text).toContain("(suggested by Bob)");
+    expect(edit.text).not.toContain("🕒");
+    expect(edit.keyboard[1][0].text).toBe("Sun 20 Dec 18:30 (1 in)");
+    expect(tg.of("sendMessage")).toHaveLength(0);
+  });
+
+  it("puts the usual buttons back on Cancel", async () => {
+    const event = await createViaInline([{ start: "2026-12-19T19:00:00", end: "2026-12-19T20:00:00" }]);
+    await tap(bob, `s:${event.id}`);
+    await tap(bob, `x:${event.id}`);
+    const edit = lastEdit();
+    expect(edit.text).not.toContain("🕒");
+    expect(texts(edit.keyboard)[0]).toEqual(["I'm in", "I'm out"]);
+    expect((await store.getEvent(event.id))!.slots).toHaveLength(1);
+  });
+
+  it("adds a suggestion without counting in someone who has no email", async () => {
+    const event = await createViaInline([{ start: "2026-12-19T19:00:00", end: "2026-12-19T20:00:00" }]);
+    await tap(carol, `pm:${event.id}:20261219:2000`);
+    const loaded = (await store.getEvent(event.id))!;
+    expect(loaded.slots[1].voters).toEqual([]);
+    expect(tg.last("answerCallbackQuery")!.args).toEqual(["cb", "Added Sat 19 Dec 20:00. Set your email to join it.", true]);
+  });
+
+  it("counts you in when the suggested time is already there", async () => {
+    const event = await createViaInline([{ start: "2026-12-19T19:00:00", end: "2026-12-19T20:00:00" }]);
+    await tap(bob, `pm:${event.id}:20261219:1900`);
+    const loaded = (await store.getEvent(event.id))!;
+    expect(loaded.slots).toHaveLength(1);
+    expect(loaded.slots[0].voters.map((v) => v.userId)).toEqual([10, 20]);
+    expect(tg.last("answerCallbackQuery")!.args[1]).toBe("You're in for Sat 19 Dec 19:00!");
+  });
+
+  it("refuses more than the maximum number of times", async () => {
+    const times = Array.from({ length: MAX_SLOTS }, (_, i) => ({ start: `2026-12-${10 + i}T19:00:00`, end: `2026-12-${10 + i}T20:00:00` }));
+    const event = await createViaInline(times);
+    await tap(bob, `s:${event.id}`);
+    expect(tg.last("answerCallbackQuery")!.args).toEqual(["cb", `This event already has ${MAX_SLOTS} times, the most it can have.`, true]);
+    await tap(bob, `pm:${event.id}:20261230:1900`);
+    expect((await store.getEvent(event.id))!.slots).toHaveLength(MAX_SLOTS);
+  });
+
+  it("shows one calendar link per time on the message", async () => {
+    const event = await createViaInline([
+      { start: "2026-12-19T19:00:00", end: "2026-12-19T20:00:00" },
+      { start: "2026-12-20T20:00:00", end: "2026-12-20T21:00:00" },
+    ]);
+    await tap(bob, `t:${event.id}:${event.slots[1].id}`);
+    tg.calls.length = 0;
+
+    await tap(alice, `c:${event.id}`);
+    const edit = lastEdit();
+    expect(edit.text).toContain("📅 Pick the time to save.");
+    const [sat, sun, back] = edit.keyboard.map((row) => row[0]);
+    expect(sat.url).toContain("dates=20261219T190000/20261219T200000");
+    expect(sat.url).not.toContain("bob");
+    expect(sun.text).toBe("📅 Sun 20 Dec 20:00 (2 in)");
+    expect(decodeURIComponent(sun.url!)).toContain("add=alice@test.com,bob@test.com");
+    expect(back).toEqual({ text: "◀ Back", callback_data: `x:${event.id}` });
+  });
+
+  it("upgrades a message sent before time slots on the first tap", async () => {
+    await testEnv.DB.exec("INSERT INTO rsvps (inline_message_id, user_id) VALUES ('old1', 10)");
+    await tap(bob, "y:Dinner:1735689600:1735696800:10", "old1");
+    const id = (await store.getEventIdByInlineMessage("old1"))!;
+    const event = (await store.getEvent(id))!;
+    expect(event.title).toBe("Dinner");
+    expect(event.slots[0]).toMatchObject({ start: "20250101T000000", end: "20250101T020000" });
+    expect(event.slots[0].voters.map((v) => v.userId)).toEqual([10, 20]);
+    const edit = lastEdit();
+    expect(edit.inlineMessageId).toBe("old1");
+    expect(edit.text).toContain("Attendees: Alice, Bob");
+    expect(edit.keyboard[0][0].callback_data).toBe(`y:${id}:${event.slots[0].id}`);
+    expect(tg.last("answerCallbackQuery")!.args[1]).toBe("You're in!");
+  });
+
+  it("answers a tap on a deleted event", async () => {
+    await tap(bob, "t:gone123:1");
+    expect(tg.last("answerCallbackQuery")!.args).toEqual(["cb", "I can't find that event anymore.", true]);
   });
 });
 

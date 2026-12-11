@@ -12,6 +12,7 @@ import {
 
 const DEBUG = true;
 const BOT_USERNAME = "tinyinvitebot";
+export const MAX_SLOTS = 8;
 
 export interface Env {
   DB: D1Database;
@@ -27,15 +28,38 @@ export interface User {
   updatedAt: string;
 }
 
-export interface Rsvp {
-  inlineMessageId: string;
+// Floating local wall-clock times, YYYYMMDDTHHmmSS (no timezone).
+export interface SlotTime {
+  start: string;
+  end: string;
+}
+
+export interface Voter {
   userId: number;
-  createdAt: string;
+  email: string | null;
+}
+
+export interface TimeSlot extends SlotTime {
+  id: number;
+  suggestedBy: number | null; // null for the times read from the organizer's text
+  voters: Voter[];
+}
+
+export interface EventRecord {
+  id: string;
+  organizerId: number;
+  title: string;
+  inlineMessageId: string | null;
+  slots: TimeSlot[]; // sorted by start
 }
 
 // --- Datetime helpers ---
 // Compact wall-clock format: YYYYMMDDTHHmmSS, optionally trailing Z. Everything is
-// computed in UTC so the wall-clock digits round-trip untouched.
+// computed in UTC so the wall-clock digits round-trip untouched. A "day" is YYYYMMDD.
+
+const DAY_MS = 24 * 60 * 60_000;
+const DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
 
 function pad2(n: number): string {
   return String(n).padStart(2, "0");
@@ -56,96 +80,96 @@ function msToCompact(ms: number): string {
   return `${d.getUTCFullYear()}${pad2(d.getUTCMonth() + 1)}${pad2(d.getUTCDate())}T${pad2(d.getUTCHours())}${pad2(d.getUTCMinutes())}${pad2(d.getUTCSeconds())}`;
 }
 
+function dayToMs(day: string): number {
+  return compactToMs(`${day.slice(0, 8)}T000000`);
+}
+
+function msToDay(ms: number): string {
+  return msToCompact(ms).slice(0, 8);
+}
+
+export function todayDay(now = Date.now()): string {
+  return msToDay(now);
+}
+
 export function isoToCompact(iso: string): string {
   const m = iso.trim().match(/(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?/);
   if (!m) throw new Error(`Invalid datetime from model: ${iso}`);
   return `${m[1]}${m[2]}${m[3]}T${m[4]}${m[5]}${m[6] ?? "00"}`;
 }
 
-export function formatDatetime(dt: string): string {
-  const d = new Date(compactToMs(dt));
-  const days = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
-  const months = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
-  const day = d.getUTCDate();
-  const suffix = day === 1 || day === 21 || day === 31 ? "st" : day === 2 || day === 22 ? "nd" : day === 3 || day === 23 ? "rd" : "th";
-  return `${days[d.getUTCDay()]} the ${day}${suffix} of ${months[d.getUTCMonth()]} ${d.getUTCFullYear()} ${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}`;
+function clock(ms: number): string {
+  const d = new Date(ms);
+  return `${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}`;
 }
 
-// --- Calendar event ---
+// "Saturday the 14th of December 2026"
+export function formatDay(dayOrDatetime: string): string {
+  const d = new Date(dayToMs(dayOrDatetime));
+  const day = d.getUTCDate();
+  const suffix = day === 1 || day === 21 || day === 31 ? "st" : day === 2 || day === 22 ? "nd" : day === 3 || day === 23 ? "rd" : "th";
+  return `${DAYS[d.getUTCDay()]} the ${day}${suffix} of ${MONTHS[d.getUTCMonth()]} ${d.getUTCFullYear()}`;
+}
 
-export class CalendarEvent {
-  constructor(
-    public title: string,
-    public start: string, // floating local time, YYYYMMDDTHHmmSS (no timezone)
-    public end: string,
-  ) {}
+export function formatDatetime(dt: string): string {
+  return `${formatDay(dt)} ${clock(compactToMs(dt))}`;
+}
 
-  static fromCallback(data: string): { action: string; event: CalendarEvent; organizerId: number } {
-    const parts = data.split(":");
-    const action = parts[0];
-    const title = parts.slice(1, -3).join(":");
-    const start = msToCompact(Number(parts[parts.length - 3]) * 1000);
-    const end = msToCompact(Number(parts[parts.length - 2]) * 1000);
-    const organizerId = Number(parts[parts.length - 1]);
-    return { action, event: new CalendarEvent(title, start, end), organizerId };
-  }
+// "Sat 14 Dec"
+function shortDay(ms: number): string {
+  const d = new Date(ms);
+  return `${DAYS[d.getUTCDay()].slice(0, 3)} ${d.getUTCDate()} ${MONTHS[d.getUTCMonth()].slice(0, 3)}`;
+}
 
-  // callback_data is capped at 64 bytes by Telegram. Epoch seconds keep the times
-  // compact and the title is trimmed until the whole payload fits.
-  callbackData(action: string, organizerId: number): string {
-    const start = compactToMs(this.start) / 1000;
-    const end = compactToMs(this.end) / 1000;
-    const encoder = new TextEncoder();
-    let title = this.title;
-    const build = () => `${action}:${title}:${start}:${end}:${organizerId}`;
-    let encoded = build();
-    while (encoder.encode(encoded).length > 64) {
-      if (title === "") throw new Error("callback data exceeds 64 bytes");
-      title = title.slice(0, -1);
-      encoded = build();
-    }
-    return encoded;
-  }
+// "Sat 14 Dec 19:00", short enough for a button.
+export function shortDatetime(dt: string): string {
+  const ms = compactToMs(dt);
+  return `${shortDay(ms)} ${clock(ms)}`;
+}
 
-  googleCalendarUrl(emails: string[]): string {
-    const dates = `${stripZ(this.start)}/${stripZ(this.end)}`;
-    let url = `https://calendar.google.com/calendar/render?action=TEMPLATE&text=${encodeURIComponent(this.title)}&dates=${dates}`;
-    if (emails.length > 0) url += `&add=${encodeURIComponent(emails.join(","))}`;
-    return url;
-  }
+// "Saturday the 14th of December 2026 19:00 to 21:00"
+export function formatSlot(slot: SlotTime): string {
+  const sameDay = slot.start.slice(0, 8) === slot.end.slice(0, 8);
+  return `${formatDatetime(slot.start)} to ${sameDay ? clock(compactToMs(slot.end)) : formatDatetime(slot.end)}`;
+}
 
-  dateRange(): string {
-    return `${formatDatetime(this.start)} — ${formatDatetime(this.end)}`;
-  }
+function slotDurationMs(slot: SlotTime | undefined): number {
+  if (!slot) return 60 * 60_000;
+  const ms = compactToMs(slot.end) - compactToMs(slot.start);
+  return ms > 0 ? ms : 60 * 60_000;
+}
 
-  message(attendeeNames: string[]): string {
-    const attendeeLine = attendeeNames.length > 0 ? attendeeNames.join(", ") : "No RSVPs yet";
-    return `📅 ${this.title}\n${this.dateRange()}\n\nAttendees: ${attendeeLine}`;
-  }
+// --- Event IDs ---
+// Short and alphanumeric so they fit in callback data and in /start deep links.
 
-  calendarButton(emails: string[]): InlineKeyboardButton {
-    return { text: "Save to Google Calendar", url: this.googleCalendarUrl(emails) };
-  }
+const ID_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
 
-  keyboard(organizerId: number, emails: string[] = []): InlineKeyboardButton[][] {
-    return [
-      [
-        { text: "I'm in", callback_data: this.callbackData("y", organizerId) },
-        { text: "I'm out", callback_data: this.callbackData("n", organizerId) },
-      ],
-      [
-        this.calendarButton(emails),
-        { text: "Set your email", url: `https://t.me/${BOT_USERNAME}?start=set_email` },
-      ],
-    ];
-  }
-
-  joinedNotice(attendeeName: string): string {
-    return `${attendeeName} has joined your event "${this.title}". Send it out if you're done.`;
-  }
+export function newEventId(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(10));
+  return Array.from(bytes, (b) => ID_ALPHABET[b % ID_ALPHABET.length]).join("");
 }
 
 // --- Store ---
+
+interface EventRow {
+  id: string;
+  organizer_id: number;
+  title: string;
+  inline_message_id: string | null;
+}
+
+interface SlotRow {
+  id: number;
+  starts_at: string;
+  ends_at: string;
+  suggested_by: number | null;
+}
+
+interface VoteRow {
+  slot_id: number;
+  user_id: number;
+  email: string | null;
+}
 
 export class Store {
   constructor(private db: D1Database) {}
@@ -173,42 +197,138 @@ export class Store {
     return (await this.getUser(userId))!;
   }
 
-  async addRsvp(inlineMessageId: string, userId: number): Promise<Rsvp> {
-    await this.db
-      .prepare(
-        `INSERT OR REPLACE INTO rsvps (inline_message_id, user_id, created_at)
-         VALUES (?, ?, datetime('now'))`
-      )
-      .bind(inlineMessageId, userId)
-      .run();
-    return { inlineMessageId, userId, createdAt: new Date().toISOString() };
+  // The organizer is counted in for every time they wrote.
+  async createEvent(organizerId: number, title: string, times: SlotTime[]): Promise<EventRecord> {
+    const id = newEventId();
+    await this.db.batch([
+      this.db.prepare("INSERT INTO events (id, organizer_id, title) VALUES (?, ?, ?)").bind(id, organizerId, title),
+      ...times.map((t) =>
+        this.db
+          .prepare("INSERT OR IGNORE INTO time_slots (event_id, starts_at, ends_at) VALUES (?, ?, ?)")
+          .bind(id, stripZ(t.start), stripZ(t.end))
+      ),
+      this.db
+        .prepare("INSERT OR IGNORE INTO slot_votes (slot_id, user_id) SELECT id, ? FROM time_slots WHERE event_id = ? ORDER BY starts_at")
+        .bind(organizerId, id),
+    ]);
+    return (await this.getEvent(id))!;
   }
 
-  async removeRsvp(inlineMessageId: string, userId: number): Promise<void> {
-    await this.db
-      .prepare("DELETE FROM rsvps WHERE inline_message_id = ? AND user_id = ?")
-      .bind(inlineMessageId, userId)
-      .run();
+  async getEvent(id: string): Promise<EventRecord | null> {
+    const [events, slots, votes] = await this.db.batch<unknown>([
+      this.db.prepare("SELECT id, organizer_id, title, inline_message_id FROM events WHERE id = ?").bind(id),
+      this.db
+        .prepare("SELECT id, starts_at, ends_at, suggested_by FROM time_slots WHERE event_id = ? ORDER BY starts_at, id")
+        .bind(id),
+      this.db
+        .prepare(
+          `SELECT v.slot_id, v.user_id, u.email FROM slot_votes v
+           JOIN time_slots s ON s.id = v.slot_id
+           LEFT JOIN users u ON u.user_id = v.user_id
+           WHERE s.event_id = ?
+           ORDER BY v.rowid`
+        )
+        .bind(id),
+    ]);
+    const event = (events.results as EventRow[])[0];
+    if (!event) return null;
+    const voteRows = votes.results as VoteRow[];
+    return {
+      id: event.id,
+      organizerId: event.organizer_id,
+      title: event.title,
+      inlineMessageId: event.inline_message_id,
+      slots: (slots.results as SlotRow[]).map((s) => ({
+        id: s.id,
+        start: s.starts_at,
+        end: s.ends_at,
+        suggestedBy: s.suggested_by,
+        voters: voteRows.filter((v) => v.slot_id === s.id).map((v) => ({ userId: v.user_id, email: v.email })),
+      })),
+    };
   }
 
-  async getRsvps(inlineMessageId: string): Promise<Rsvp[]> {
-    const { results } = await this.db
-      .prepare("SELECT inline_message_id, user_id, created_at FROM rsvps WHERE inline_message_id = ? ORDER BY created_at")
+  async getEventIdByInlineMessage(inlineMessageId: string): Promise<string | null> {
+    const row = await this.db
+      .prepare("SELECT id FROM events WHERE inline_message_id = ?")
       .bind(inlineMessageId)
-      .all<{ inline_message_id: string; user_id: number; created_at: string }>();
-    return results.map((r) => ({ inlineMessageId: r.inline_message_id, userId: r.user_id, createdAt: r.created_at }));
+      .first<{ id: string }>();
+    return row?.id ?? null;
   }
 
-  async getRsvpEmails(inlineMessageId: string): Promise<string[]> {
-    const { results } = await this.db
-      .prepare(
-        `SELECT u.email FROM rsvps r
-         JOIN users u ON r.user_id = u.user_id
-         WHERE r.inline_message_id = ? AND u.email IS NOT NULL`
-      )
-      .bind(inlineMessageId)
-      .all<{ email: string }>();
-    return results.map((r) => r.email);
+  // Remembers which message the event became, so sent events are never cleaned up as drafts.
+  async linkInlineMessage(eventId: string, inlineMessageId: string): Promise<void> {
+    await this.db
+      .prepare("UPDATE OR IGNORE events SET inline_message_id = ? WHERE id = ? AND inline_message_id IS NULL")
+      .bind(inlineMessageId, eventId)
+      .run();
+  }
+
+  // Returns the slot id, and whether it is new (false when that start time was already there).
+  async addSlot(eventId: string, time: SlotTime, suggestedBy: number): Promise<{ slotId: number; added: boolean }> {
+    const insert = await this.db
+      .prepare("INSERT OR IGNORE INTO time_slots (event_id, starts_at, ends_at, suggested_by) VALUES (?, ?, ?, ?)")
+      .bind(eventId, stripZ(time.start), stripZ(time.end), suggestedBy)
+      .run();
+    const row = await this.db
+      .prepare("SELECT id FROM time_slots WHERE event_id = ? AND starts_at = ?")
+      .bind(eventId, stripZ(time.start))
+      .first<{ id: number }>();
+    return { slotId: row!.id, added: insert.meta.changes > 0 };
+  }
+
+  async addVote(slotId: number, userId: number): Promise<void> {
+    await this.db.prepare("INSERT OR IGNORE INTO slot_votes (slot_id, user_id) VALUES (?, ?)").bind(slotId, userId).run();
+  }
+
+  async removeVote(slotId: number, userId: number): Promise<void> {
+    await this.db.prepare("DELETE FROM slot_votes WHERE slot_id = ? AND user_id = ?").bind(slotId, userId).run();
+  }
+
+  async removeAllVotes(eventId: string, userId: number): Promise<void> {
+    await this.db
+      .prepare("DELETE FROM slot_votes WHERE user_id = ? AND slot_id IN (SELECT id FROM time_slots WHERE event_id = ?)")
+      .bind(userId, eventId)
+      .run();
+  }
+
+  // Every inline query stores a draft event; the ones nobody sent or touched go after 30 days.
+  async deleteStaleDrafts(): Promise<void> {
+    await this.db
+      .prepare("DELETE FROM events WHERE inline_message_id IS NULL AND created_at < datetime('now', '-30 days')")
+      .run();
+  }
+
+  // Messages sent before time slots existed carry the whole event in their buttons and keep
+  // their RSVPs in the rsvps table. The first tap turns such a message into a stored event.
+  async upgradeLegacyEvent(inlineMessageId: string, organizerId: number, title: string, time: SlotTime): Promise<string> {
+    const existing = await this.getEventIdByInlineMessage(inlineMessageId);
+    if (existing) return existing;
+    const id = newEventId();
+    try {
+      await this.db.batch([
+        this.db
+          .prepare("INSERT INTO events (id, organizer_id, title, inline_message_id) VALUES (?, ?, ?, ?)")
+          .bind(id, organizerId, title, inlineMessageId),
+        this.db
+          .prepare("INSERT INTO time_slots (event_id, starts_at, ends_at) VALUES (?, ?, ?)")
+          .bind(id, stripZ(time.start), stripZ(time.end)),
+        this.db
+          .prepare(
+            `INSERT OR IGNORE INTO slot_votes (slot_id, user_id, created_at)
+             SELECT s.id, r.user_id, r.created_at FROM rsvps r, time_slots s
+             WHERE s.event_id = ? AND r.inline_message_id = ?
+             ORDER BY r.created_at`
+          )
+          .bind(id, inlineMessageId),
+      ]);
+      return id;
+    } catch (err) {
+      // Two taps at once: the other one created the event first.
+      const created = await this.getEventIdByInlineMessage(inlineMessageId);
+      if (created) return created;
+      throw err;
+    }
   }
 }
 
@@ -220,24 +340,27 @@ type RunChatModel = (model: string, inputs: ChatCompletionsMessagesInput) => Pro
 
 interface ParsedEvent {
   title: string;
-  start: string;
-  end: string;
+  times: { start: string; end: string }[]; // ISO local datetimes, as the model wrote them
 }
 
 function buildSystemPrompt(reference: Date): string {
   const today = new Intl.DateTimeFormat("en-US", { weekday: "long", year: "numeric", month: "long", day: "numeric", timeZone: "UTC" }).format(reference);
   return `You turn the user's text into a calendar event. Today is ${today}.
 
-Work out the actual calendar date the user means, then return it as a concrete date and time.
+The user may give one time, or several alternative times for people to choose from.
+Work out the actual calendar date of each time the user means, then return it as a concrete date and time.
 
 Return ONLY a JSON object with these fields and nothing else:
 - "title": a short event title taken from the text.
-- "start": the start as a local datetime in the format YYYY-MM-DDTHH:MM:SS (24-hour, no timezone).
-- "end": the end in the same format.
+- "times": a list with one entry per time the user offers. Each entry has:
+  - "start": the start as a local datetime in the format YYYY-MM-DDTHH:MM:SS (24-hour, no timezone).
+  - "end": the end in the same format.
 
 Rules:
 - Resolve relative dates like "tomorrow", "next monday", or "in 3 days" into the real date using today's date above.
 - Use the exact clock time the user said. Never convert time zones.
+- When the user offers alternatives, such as "at 7 or 8pm" or "saturday or sunday at 6", add one entry per alternative.
+- A range such as "from 7 to 9" is one entry with that start and end, not two entries.
 - If the user gives no time, use 12:00:00.
 - If the user gives no end time, make "end" one hour after "start".
 
@@ -249,12 +372,13 @@ export function parseModelEvent(raw: unknown): ParsedEvent {
   const json = text.replace(/<think>[\s\S]*?<\/think>/g, "").match(/\{[\s\S]*\}/)?.[0];
   if (!json) throw new Error("model returned no JSON");
   const obj = JSON.parse(json) as Record<string, unknown>;
-  if (typeof obj.start !== "string") throw new Error("model returned no start time");
-  return {
-    title: typeof obj.title === "string" ? obj.title : "",
-    start: obj.start,
-    end: typeof obj.end === "string" ? obj.end : "",
-  };
+  // Also accept a single top-level start/end, the shape used before multiple times.
+  const entries: unknown[] = Array.isArray(obj.times) ? obj.times : [obj];
+  const times = entries
+    .filter((t): t is Record<string, unknown> => typeof t === "object" && t !== null && typeof (t as Record<string, unknown>).start === "string")
+    .map((t) => ({ start: t.start as string, end: typeof t.end === "string" ? t.end : "" }));
+  if (times.length === 0) throw new Error("model returned no start time");
+  return { title: typeof obj.title === "string" ? obj.title : "", times };
 }
 
 async function extractEvent(ai: Ai, query: string, reference: Date): Promise<ParsedEvent> {
@@ -279,75 +403,317 @@ async function extractEvent(ai: Ai, query: string, reference: Date): Promise<Par
   }
 }
 
-async function parseEventWithAI(ai: Ai, query: string): Promise<CalendarEvent> {
-  const reference = new Date();
-  const parsed = await extractEvent(ai, query, reference);
-  const start = isoToCompact(parsed.start);
-  let end: string;
-  try {
-    end = isoToCompact(parsed.end);
-  } catch {
-    end = msToCompact(compactToMs(start) + 60 * 60_000);
+// Turns the model's times into sorted, de-duplicated slots.
+export function toSlotTimes(times: { start: string; end: string }[]): SlotTime[] {
+  const byStart = new Map<string, SlotTime>();
+  for (const t of times) {
+    let start: string;
+    try {
+      start = isoToCompact(t.start);
+    } catch {
+      continue;
+    }
+    let end: string;
+    try {
+      end = isoToCompact(t.end);
+    } catch {
+      end = "";
+    }
+    if (!end || compactToMs(end) <= compactToMs(start)) end = msToCompact(compactToMs(start) + 60 * 60_000);
+    if (!byStart.has(start)) byStart.set(start, { start, end });
   }
-  return new CalendarEvent(parsed.title.trim() || "Event", start, end);
+  const slots = [...byStart.values()].sort((a, b) => a.start.localeCompare(b.start)).slice(0, MAX_SLOTS);
+  if (slots.length === 0) throw new Error("model returned no valid time");
+  return slots;
 }
 
-// --- RSVP helpers ---
+async function parseEventWithAI(ai: Ai, query: string): Promise<{ title: string; times: SlotTime[] }> {
+  const parsed = await extractEvent(ai, query, new Date());
+  return { title: parsed.title.trim() || "Event", times: toSlotTimes(parsed.times) };
+}
 
-async function rsvpNames(telegram: TelegramClient, rsvps: Rsvp[], organizerId: number): Promise<string[]> {
-  const ordered = [
-    ...rsvps.filter((r) => r.userId === organizerId),
-    ...rsvps.filter((r) => r.userId !== organizerId),
+// --- Callback data ---
+// Telegram caps callback_data at 64 bytes, so buttons carry the event id and the store
+// holds the rest.
+//   y:<event>:<slot>   I'm in (single-time events)
+//   t:<event>:<slot>   toggle a time (events with several times)
+//   n:<event>          I'm out of every time
+//   s:<event>          suggest a time: the buttons turn into a day picker
+//   pw:<event>:<day>   picker: show 7 days from <day>
+//   pd:<event>:<day>   picker: day chosen, show hours
+//   ph:<event>:<day>:<HH>      picker: hour chosen, show minutes
+//   pm:<event>:<day>:<HHmm>    picker: time chosen, add it
+//   c:<event>          save to calendar: the buttons turn into one calendar link per time
+//   x:<event>          back to the usual buttons
+// Older messages use y|n:<title>:<start epoch>:<end epoch>:<organizer>.
+
+export type Callback =
+  | { action: "legacy"; vote: "y" | "n"; title: string; time: SlotTime; organizerId: number }
+  | { action: "y" | "t"; eventId: string; slotId: number }
+  | { action: "n" | "s" | "c" | "x"; eventId: string }
+  | { action: "pw" | "pd"; eventId: string; day: string }
+  | { action: "ph"; eventId: string; day: string; hour: number }
+  | { action: "pm"; eventId: string; day: string; hour: number; minute: number };
+
+const EVENT_ID_RE = /^[A-Za-z0-9]{1,32}$/;
+const DAY_RE = /^\d{8}$/;
+
+export function parseCallback(data: string): Callback | null {
+  const parts = data.split(":");
+  const [action, eventId] = parts;
+
+  if ((action === "y" || action === "n") && parts.length >= 5) {
+    const [start, end, organizer] = parts.slice(-3).map(Number);
+    if (![start, end, organizer].every(Number.isFinite)) return null;
+    return {
+      action: "legacy",
+      vote: action,
+      title: parts.slice(1, -3).join(":"),
+      time: { start: msToCompact(start * 1000), end: msToCompact(end * 1000) },
+      organizerId: organizer,
+    };
+  }
+
+  if (!eventId || !EVENT_ID_RE.test(eventId)) return null;
+
+  switch (action) {
+    case "y":
+    case "t": {
+      const slotId = Number(parts[2]);
+      return parts.length === 3 && Number.isInteger(slotId) ? { action, eventId, slotId } : null;
+    }
+    case "n":
+    case "s":
+    case "c":
+    case "x":
+      return parts.length === 2 ? { action, eventId } : null;
+    case "pw":
+    case "pd":
+      return parts.length === 3 && DAY_RE.test(parts[2]) ? { action, eventId, day: parts[2] } : null;
+    case "ph": {
+      const hour = Number(parts[3]);
+      if (parts.length !== 4 || !DAY_RE.test(parts[2]) || !/^\d{2}$/.test(parts[3]) || hour > 23) return null;
+      return { action, eventId, day: parts[2], hour };
+    }
+    case "pm": {
+      if (parts.length !== 4 || !DAY_RE.test(parts[2]) || !/^\d{4}$/.test(parts[3])) return null;
+      const hour = Number(parts[3].slice(0, 2));
+      const minute = Number(parts[3].slice(2));
+      if (hour > 23 || minute > 59) return null;
+      return { action, eventId, day: parts[2], hour, minute };
+    }
+  }
+  return null;
+}
+
+// --- Rendering ---
+
+type Names = Map<number, string>;
+type Keyboard = InlineKeyboardButton[][];
+
+function nameOf(names: Names, userId: number): string {
+  return names.get(userId) ?? "Unknown";
+}
+
+// Everyone who is in for at least one time, organizer first.
+export function attendeeIds(event: EventRecord): number[] {
+  const ids = [...new Set(event.slots.flatMap((s) => s.voters.map((v) => v.userId)))];
+  return [...ids.filter((id) => id === event.organizerId), ...ids.filter((id) => id !== event.organizerId)];
+}
+
+// Everyone whose name the message shows.
+function peopleIn(event: EventRecord): number[] {
+  const suggesters = event.slots.flatMap((s) => (s.suggestedBy === null ? [] : [s.suggestedBy]));
+  return [...new Set([...attendeeIds(event), ...suggesters])];
+}
+
+export function eventText(event: EventRecord, names: Names): string {
+  const attendees = attendeeIds(event).map((id) => nameOf(names, id));
+  const attendeeLine = attendees.length > 0 ? attendees.join(", ") : "No RSVPs yet";
+
+  if (event.slots.length === 1) {
+    return `📅 ${event.title}\n${formatSlot(event.slots[0])}\n\nAttendees: ${attendeeLine}`;
+  }
+
+  const slotLines = event.slots.map((slot) => {
+    const by = slot.suggestedBy === null ? "" : ` (suggested by ${nameOf(names, slot.suggestedBy)})`;
+    const voters = slot.voters.length > 0 ? `✅ ${slot.voters.map((v) => nameOf(names, v.userId)).join(", ")}` : "No one yet";
+    return `• ${formatSlot(slot)}${by}\n   ${voters}`;
+  });
+  return `📅 ${event.title}\n\nWhich times work? Tap the ones you can make.\n\n${slotLines.join("\n")}\n\nAttendees: ${attendeeLine}`;
+}
+
+function slotLabel(slot: TimeSlot): string {
+  const count = slot.voters.length;
+  return count > 0 ? `${shortDatetime(slot.start)} (${count} in)` : shortDatetime(slot.start);
+}
+
+export function googleCalendarUrl(title: string, time: SlotTime, emails: string[]): string {
+  const dates = `${stripZ(time.start)}/${stripZ(time.end)}`;
+  let url = `https://calendar.google.com/calendar/render?action=TEMPLATE&text=${encodeURIComponent(title)}&dates=${dates}`;
+  if (emails.length > 0) url += `&add=${encodeURIComponent(emails.join(","))}`;
+  return url;
+}
+
+// The guests are the people who are in for that time.
+function slotCalendarUrl(event: EventRecord, slot: TimeSlot): string {
+  const emails = slot.voters.flatMap((v) => (v.email ? [v.email] : []));
+  return googleCalendarUrl(event.title, slot, emails);
+}
+
+export function eventKeyboard(event: EventRecord): Keyboard {
+  const emailButton: InlineKeyboardButton = { text: "Set your email", url: `https://t.me/${BOT_USERNAME}?start=set_email` };
+  const canSuggest = event.slots.length < MAX_SLOTS;
+
+  if (event.slots.length === 1) {
+    const slot = event.slots[0];
+    return [
+      [
+        { text: "I'm in", callback_data: `y:${event.id}:${slot.id}` },
+        { text: "I'm out", callback_data: `n:${event.id}` },
+      ],
+      ...(canSuggest ? [[{ text: "Suggest another time", callback_data: `s:${event.id}` }]] : []),
+      [{ text: "Save to Google Calendar", url: slotCalendarUrl(event, slot) }, emailButton],
+    ];
+  }
+
+  return [
+    ...event.slots.map((slot) => [{ text: slotLabel(slot), callback_data: `t:${event.id}:${slot.id}` }]),
+    [
+      { text: "I'm out", callback_data: `n:${event.id}` },
+      ...(canSuggest ? [{ text: "Suggest a time", callback_data: `s:${event.id}` }] : []),
+    ],
+    [{ text: "Save to Google Calendar", callback_data: `c:${event.id}` }, emailButton],
   ];
-  return Promise.all(
-    ordered.map(async (r) => {
+}
+
+// One Google Calendar link per time, for the calendar choice and the organizer's notice.
+export function calendarKeyboard(event: EventRecord): Keyboard {
+  if (event.slots.length === 1) return [[{ text: "Save to Google Calendar", url: slotCalendarUrl(event, event.slots[0]) }]];
+  return event.slots.map((slot) => [{ text: `📅 ${slotLabel(slot)}`, url: slotCalendarUrl(event, slot) }]);
+}
+
+export function joinedNotice(event: EventRecord, slot: TimeSlot, attendeeName: string): string {
+  if (event.slots.length === 1) return `${attendeeName} has joined your event "${event.title}". Send it out if you're done.`;
+  return `${attendeeName} is in for ${shortDatetime(slot.start)} at your event "${event.title}". Send it out if you're done.`;
+}
+
+// --- Time picker and calendar choice ---
+// Both happen on the event message itself: its buttons turn into the picker for a moment,
+// and a line under the text says what to pick. Everyone in the chat sees the same buttons.
+
+export interface View {
+  hint: string;
+  keyboard: Keyboard;
+}
+
+// Starts a few days before the first time so the event's own days are in view, never before today.
+export function pickerStartDay(event: EventRecord, around?: string, now = Date.now()): string {
+  const today = dayToMs(todayDay(now));
+  const anchor = around ?? event.slots[0]?.start ?? todayDay(now);
+  return msToDay(Math.max(today, dayToMs(anchor) - 3 * DAY_MS));
+}
+
+function cancelButton(event: EventRecord): InlineKeyboardButton {
+  return { text: "✕ Cancel", callback_data: `x:${event.id}` };
+}
+
+export function dayPickerView(event: EventRecord, from: string, now = Date.now()): View {
+  const today = dayToMs(todayDay(now));
+  const start = Math.max(dayToMs(from), today);
+  const taken = new Set(event.slots.map((s) => s.start.slice(0, 8)));
+  const days = Array.from({ length: 7 }, (_, i) => start + i * DAY_MS);
+  const buttons = days.map((ms) => {
+    const day = msToDay(ms);
+    const label = shortDay(ms).split(" ").slice(0, 2).join(" "); // "Sat 14"
+    return { text: taken.has(day) ? `${label} •` : label, callback_data: `pd:${event.id}:${day}` };
+  });
+  const nav: InlineKeyboardButton[] = [];
+  if (start > today) nav.push({ text: "◀ Earlier", callback_data: `pw:${event.id}:${msToDay(Math.max(start - 7 * DAY_MS, today))}` });
+  nav.push({ text: "Later ▶", callback_data: `pw:${event.id}:${msToDay(start + 7 * DAY_MS)}` });
+
+  const marked = days.some((ms) => taken.has(msToDay(ms))) ? " Days with a • already have a time." : "";
+  return {
+    hint: `🕒 New time: pick a day (${shortDay(days[0])} to ${shortDay(days[6])}).${marked}`,
+    keyboard: [buttons.slice(0, 4), buttons.slice(4), nav, [cancelButton(event)]],
+  };
+}
+
+export function hourPickerView(event: EventRecord, day: string, now = Date.now()): View {
+  const hours = Array.from({ length: 24 }, (_, h) => ({ text: `${pad2(h)}:00`, callback_data: `ph:${event.id}:${day}:${pad2(h)}` }));
+  const rows: Keyboard = [];
+  for (let i = 0; i < hours.length; i += 4) rows.push(hours.slice(i, i + 4));
+  rows.push([{ text: "◀ Other day", callback_data: `pw:${event.id}:${pickerStartDay(event, day, now)}` }, cancelButton(event)]);
+  return { hint: `🕒 New time on ${formatDay(day)}: pick the hour.`, keyboard: rows };
+}
+
+export function minutePickerView(event: EventRecord, day: string, hour: number): View {
+  const hh = pad2(hour);
+  return {
+    hint: `🕒 New time on ${formatDay(day)}: pick the minutes.`,
+    keyboard: [
+      [0, 15, 30, 45].map((m) => ({ text: `${hh}:${pad2(m)}`, callback_data: `pm:${event.id}:${day}:${hh}${pad2(m)}` })),
+      [{ text: "◀ Other hour", callback_data: `pd:${event.id}:${day}` }, cancelButton(event)],
+    ],
+  };
+}
+
+export function calendarView(event: EventRecord): View {
+  return {
+    hint: "📅 Pick the time to save. The people who are in for it are added as guests.",
+    keyboard: [...calendarKeyboard(event), [{ text: "◀ Back", callback_data: `x:${event.id}` }]],
+  };
+}
+
+const FULL_TEXT = `This event already has ${MAX_SLOTS} times, the most it can have.`;
+
+// --- Event message helpers ---
+
+async function userNames(telegram: TelegramClient, ids: number[]): Promise<Names> {
+  const entries = await Promise.all(
+    [...new Set(ids)].map(async (id): Promise<[number, string]> => {
       try {
-        const chat = await telegram.getChat(r.userId);
-        return chat.first_name ?? "Unknown";
+        const chat = await telegram.getChat(id);
+        return [id, chat.first_name ?? "Unknown"];
       } catch {
-        return "Unknown";
+        return [id, "Unknown"];
       }
     })
   );
+  return new Map(entries);
 }
 
+// Redraws the event message. With a view, the buttons show that view instead of the usual ones.
 async function refreshEventMessage(
   telegram: TelegramClient,
   store: Store,
+  eventId: string,
   inlineMessageId: string,
-  event: CalendarEvent,
-  organizerId: number,
-): Promise<void> {
-  const rsvps = await store.getRsvps(inlineMessageId);
-  if (!rsvps.some((r) => r.userId === organizerId)) {
-    await store.addRsvp(inlineMessageId, organizerId);
-    rsvps.push({ inlineMessageId, userId: organizerId, createdAt: new Date().toISOString() });
-  }
-  const [names, emails] = await Promise.all([
-    rsvpNames(telegram, rsvps, organizerId),
-    store.getRsvpEmails(inlineMessageId),
-  ]);
-  await telegram.editMessageText(inlineMessageId, event.message(names), { inline_keyboard: event.keyboard(organizerId, emails) });
+  view?: (event: EventRecord) => View,
+): Promise<EventRecord | null> {
+  const event = await store.getEvent(eventId);
+  if (!event) return null;
+  const names = await userNames(telegram, peopleIn(event));
+  const shown = view?.(event);
+  const text = shown ? `${eventText(event, names)}\n\n${shown.hint}` : eventText(event, names);
+  await telegram.editMessageText(inlineMessageId, text, { inline_keyboard: shown ? shown.keyboard : eventKeyboard(event) });
+  return event;
 }
 
-async function notifyOrganizer(
-  telegram: TelegramClient,
-  store: Store,
-  inlineMessageId: string,
-  event: CalendarEvent,
-  organizerId: number,
-  attendee: TelegramUser,
-): Promise<void> {
-  if (attendee.id === organizerId) return;
-  const emails = await store.getRsvpEmails(inlineMessageId);
-  await telegram.sendMessage(organizerId, event.joinedNotice(attendee.first_name), {
-    inline_keyboard: [[event.calendarButton(emails)]],
+async function notifyOrganizer(telegram: TelegramClient, event: EventRecord, slotId: number, attendee: TelegramUser): Promise<void> {
+  if (attendee.id === event.organizerId) return;
+  const slot = event.slots.find((s) => s.id === slotId);
+  if (!slot) return;
+  await telegram.sendMessage(event.organizerId, joinedNotice(event, slot, attendee.first_name), {
+    inline_keyboard: calendarKeyboard(event),
   });
 }
 
 // --- Bot logic ---
 
 const EMAIL_PROMPT = "Reply to this message with your email address (e.g. you@example.com).";
+const NO_EMAIL_ALERT = "Please set your email first! Tap \"Set email\" below to DM me.";
+const GONE_TEXT = "I can't find that event anymore.";
 
 export function isValidEmail(email: string): boolean {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
@@ -424,29 +790,33 @@ async function handleMessage(message: TelegramMessage, telegram: TelegramClient,
   }
 }
 
-async function handleInlineQuery(query: TelegramInlineQuery, telegram: TelegramClient, ai: Ai): Promise<void> {
+async function handleInlineQuery(query: TelegramInlineQuery, telegram: TelegramClient, store: Store, ai: Ai): Promise<void> {
   if (!query.query.trim()) {
     await telegram.answerInlineQuery(query.id, []);
     return;
   }
 
   try {
-    const event = await parseEventWithAI(ai, query.query);
+    const { title, times } = await parseEventWithAI(ai, query.query);
+    // Stored now because the buttons only carry the event id. Unsent drafts are cleaned up later.
+    const event = await store.createEvent(query.from.id, title, times);
+    const names: Names = new Map([[query.from.id, query.from.first_name ?? "Unknown"]]);
 
     const result: InlineQueryResultArticle = {
       type: "article",
-      id: crypto.randomUUID(),
+      id: event.id,
       title: event.title,
-      description: event.dateRange(),
+      description: event.slots.map((s) => shortDatetime(s.start)).join(" or "),
       input_message_content: {
-        message_text: event.message([query.from.first_name ?? "Unknown"]),
+        message_text: eventText(event, names),
       },
       reply_markup: {
-        inline_keyboard: event.keyboard(query.from.id),
+        inline_keyboard: eventKeyboard(event),
       },
     };
 
     await telegram.answerInlineQuery(query.id, [result]);
+    await store.deleteStaleDrafts();
   } catch (err) {
     if (DEBUG) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -467,40 +837,158 @@ async function handleInlineQuery(query: TelegramInlineQuery, telegram: TelegramC
 
 async function handleChosenInlineResult(result: TelegramChosenInlineResult, store: Store): Promise<void> {
   if (!result.inline_message_id) return;
-  await store.addRsvp(result.inline_message_id, result.from.id);
+  await store.linkInlineMessage(result.result_id, result.inline_message_id);
+}
+
+// "I'm in" (mode "in") or a tap on one of several times (mode "toggle").
+async function vote(
+  telegram: TelegramClient,
+  store: Store,
+  queryId: string,
+  from: TelegramUser,
+  inlineMessageId: string,
+  event: EventRecord,
+  slotId: number,
+  mode: "in" | "toggle",
+): Promise<void> {
+  const slot = event.slots.find((s) => s.id === slotId);
+  if (!slot) {
+    await telegram.answerCallbackQuery(queryId, "That time is no longer on the list.", true);
+    return;
+  }
+  const label = event.slots.length === 1 ? "" : ` for ${shortDatetime(slot.start)}`;
+  const alreadyIn = slot.voters.some((v) => v.userId === from.id);
+
+  if (alreadyIn && mode === "toggle") {
+    await store.removeVote(slot.id, from.id);
+    await refreshEventMessage(telegram, store, event.id, inlineMessageId);
+    await telegram.answerCallbackQuery(queryId, `You're out${label}`);
+    return;
+  }
+
+  if (!alreadyIn) {
+    const user = await store.getUser(from.id);
+    if (!user?.email) {
+      await telegram.answerCallbackQuery(queryId, NO_EMAIL_ALERT, true);
+      return;
+    }
+    await store.addVote(slot.id, from.id);
+  }
+  const updated = await refreshEventMessage(telegram, store, event.id, inlineMessageId);
+  if (!alreadyIn && updated) await notifyOrganizer(telegram, updated, slot.id, from);
+  await telegram.answerCallbackQuery(queryId, `You're in${label}!`);
+}
+
+// The last picker tap: adds the time, counts the person in for it, and puts the usual buttons back.
+async function suggestTime(
+  telegram: TelegramClient,
+  store: Store,
+  queryId: string,
+  from: TelegramUser,
+  inlineMessageId: string,
+  event: EventRecord,
+  day: string,
+  hour: number,
+  minute: number,
+): Promise<void> {
+  const start = msToCompact(dayToMs(day) + (hour * 60 + minute) * 60_000);
+  const isNew = !event.slots.some((s) => s.start === start);
+  if (isNew && event.slots.length >= MAX_SLOTS) {
+    await refreshEventMessage(telegram, store, event.id, inlineMessageId);
+    await telegram.answerCallbackQuery(queryId, FULL_TEXT, true);
+    return;
+  }
+  const time = { start, end: msToCompact(compactToMs(start) + slotDurationMs(event.slots[0])) };
+  const { slotId } = await store.addSlot(event.id, time, from.id);
+  const email = (await store.getUser(from.id))?.email;
+  if (email) await store.addVote(slotId, from.id);
+  await refreshEventMessage(telegram, store, event.id, inlineMessageId);
+
+  const when = shortDatetime(start);
+  if (!email) {
+    await telegram.answerCallbackQuery(queryId, `Added ${when}. Set your email to join it.`, true);
+    return;
+  }
+  await telegram.answerCallbackQuery(queryId, isNew ? `Added ${when}, you're in for it!` : `You're in for ${when}!`);
+}
+
+// Messages sent before time slots existed turn into a stored event on their first tap.
+async function resolveCallback(callback: Callback, inlineMessageId: string, store: Store): Promise<Exclude<Callback, { action: "legacy" }>> {
+  if (callback.action !== "legacy") return callback;
+  const eventId = await store.upgradeLegacyEvent(inlineMessageId, callback.organizerId, callback.title, callback.time);
+  if (callback.vote === "n") return { action: "n", eventId };
+  const event = (await store.getEvent(eventId))!;
+  return { action: "y", eventId, slotId: event.slots[0].id };
 }
 
 async function handleCallbackQuery(callbackQuery: TelegramCallbackQuery, telegram: TelegramClient, store: Store): Promise<void> {
   const { id: queryId, from, inline_message_id: inlineMessageId, data } = callbackQuery;
+  const parsed = data ? parseCallback(data) : null;
 
-  if (!inlineMessageId || !data) {
+  if (!parsed || !inlineMessageId) {
     await telegram.answerCallbackQuery(queryId, "Something went wrong.", true);
     return;
   }
 
-  const { action, event, organizerId } = CalendarEvent.fromCallback(data);
+  const callback = await resolveCallback(parsed, inlineMessageId, store);
+  const event = await store.getEvent(callback.eventId);
+  if (!event) {
+    await telegram.answerCallbackQuery(queryId, GONE_TEXT, true);
+    return;
+  }
+  if (!event.inlineMessageId) await store.linkInlineMessage(event.id, inlineMessageId);
 
-  if (action === "y") {
-    const user = await store.getUser(from.id);
-    if (!user?.email) {
-      await telegram.answerCallbackQuery(queryId, "Please set your email first! Tap \"Set email\" below to DM me.", true);
+  const show = async (view?: (event: EventRecord) => View) => {
+    await refreshEventMessage(telegram, store, event.id, inlineMessageId, view);
+    await telegram.answerCallbackQuery(queryId);
+  };
+
+  switch (callback.action) {
+    case "y":
+    case "t":
+      return vote(telegram, store, queryId, from, inlineMessageId, event, callback.slotId, callback.action === "y" ? "in" : "toggle");
+    case "n":
+      await store.removeAllVotes(event.id, from.id);
+      await refreshEventMessage(telegram, store, event.id, inlineMessageId);
+      await telegram.answerCallbackQuery(queryId, "You're out");
       return;
+    case "s":
+      if (event.slots.length >= MAX_SLOTS) {
+        await telegram.answerCallbackQuery(queryId, FULL_TEXT, true);
+        return;
+      }
+      return show((e) => dayPickerView(e, pickerStartDay(e)));
+    case "pw": {
+      const { day } = callback;
+      return show((e) => dayPickerView(e, day));
     }
-    await store.addRsvp(inlineMessageId, from.id);
-    await refreshEventMessage(telegram, store, inlineMessageId, event, organizerId);
-    await notifyOrganizer(telegram, store, inlineMessageId, event, organizerId, from);
-    await telegram.answerCallbackQuery(queryId, "You're in!");
-    return;
+    case "pd": {
+      const { day } = callback;
+      return show((e) => hourPickerView(e, day));
+    }
+    case "ph": {
+      const { day, hour } = callback;
+      return show((e) => minutePickerView(e, day, hour));
+    }
+    case "pm":
+      return suggestTime(telegram, store, queryId, from, inlineMessageId, event, callback.day, callback.hour, callback.minute);
+    case "c":
+      return show(calendarView);
+    case "x":
+      return show();
   }
+}
 
-  if (action === "n") {
-    await store.removeRsvp(inlineMessageId, from.id);
-    await refreshEventMessage(telegram, store, inlineMessageId, event, organizerId);
-    await telegram.answerCallbackQuery(queryId, "You're out");
-    return;
+export async function handleUpdate(update: TelegramUpdate, telegram: TelegramClient, store: Store, ai: Ai): Promise<void> {
+  if (update.callback_query) {
+    await handleCallbackQuery(update.callback_query, telegram, store);
+  } else if (update.chosen_inline_result) {
+    await handleChosenInlineResult(update.chosen_inline_result, store);
+  } else if (update.inline_query) {
+    await handleInlineQuery(update.inline_query, telegram, store, ai);
+  } else if (update.message) {
+    await handleMessage(update.message, telegram, store);
   }
-
-  await telegram.answerCallbackQuery(queryId, "Unknown action.", true);
 }
 
 // --- Worker entry point ---
@@ -513,16 +1001,7 @@ export default {
       const update: TelegramUpdate = await request.json();
       const telegram = new TelegramClient(env.BOT_TOKEN);
       const store = new Store(env.DB);
-
-      if (update.callback_query) {
-        ctx.waitUntil(handleCallbackQuery(update.callback_query, telegram, store));
-      } else if (update.chosen_inline_result) {
-        ctx.waitUntil(handleChosenInlineResult(update.chosen_inline_result, store));
-      } else if (update.inline_query) {
-        ctx.waitUntil(handleInlineQuery(update.inline_query, telegram, env.AI));
-      } else if (update.message) {
-        ctx.waitUntil(handleMessage(update.message, telegram, store));
-      }
+      ctx.waitUntil(handleUpdate(update, telegram, store, env.AI));
       return new Response("OK", { status: 200 });
     }
 
