@@ -1,4 +1,4 @@
--- The time zone an event's times are in, as an IANA name like Europe/Amsterdam.
--- The slot times stay wall-clock times in this zone. NULL means the bot's default zone,
--- which is what events made before this column were in.
+-- The time zone an event's times are in, as an IANA name like Europe/London, set only when
+-- the organizer's text named one. NULL means no zone: the times are shown and saved as written,
+-- which is how every event before this column worked.
 ALTER TABLE events ADD COLUMN time_zone TEXT;

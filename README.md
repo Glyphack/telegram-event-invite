@@ -23,12 +23,13 @@ Everything happens on the message in the group. While someone is picking, everyo
 
 ### Time zones
 
-Times are in Amsterdam time (`DEFAULT_TIME_ZONE` in `src/index.ts`) unless the text names another zone, like
-`@tinyinvitebot call friday 7pm London time`. The message shows every time in each reader's own time zone, using
-Telegram's date and time formatting; Telegram apps too old for that show the time as written, followed by the
-zone (`19:00 to 20:00 CET`). Buttons, pop-ups and the time picker can't be shown per reader, so they name the
-event's zone (`Sat 19 Dec 19:00 CET`). Google Calendar links are in UTC, so the calendar shows each person the
-event in their own zone.
+Times stay as written. `@tinyinvitebot dinner saturday at 8` is 8 o'clock with no zone: the message says 20:00, and
+the Google Calendar link opens at 20:00 in whatever zone your calendar uses.
+
+Name a zone or place to pin the time to it, like `@tinyinvitebot call friday 7pm London time`. Then the message
+shows every reader the time in their own zone, using Telegram's date and time formatting (Telegram apps too old for
+that show `19:00 to 20:00 GMT`). Buttons, pop-ups and the time picker can't differ per reader, so they name the
+zone (`Fri 18 Dec 19:00 GMT`), and Google Calendar links convert the time to each reader's zone.
 
 ## Setup
 

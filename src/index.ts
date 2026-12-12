@@ -14,8 +14,9 @@ import {
 const DEBUG = true;
 const BOT_USERNAME = "tinyinvitebot";
 export const MAX_SLOTS = 8;
-// The zone an event's times are in when the text names none.
-export const DEFAULT_TIME_ZONE = "Europe/Amsterdam";
+// Only used to work out what day it is, for "tomorrow" and the time picker. Times without a
+// zone in the text stay as written and are never converted.
+const HOME_TIME_ZONE = "Europe/Amsterdam";
 
 export interface Env {
   DB: D1Database;
@@ -31,7 +32,7 @@ export interface User {
   updatedAt: string;
 }
 
-// Wall-clock times in the event's time zone, YYYYMMDDTHHmmSS.
+// Wall-clock times as written, YYYYMMDDTHHmmSS. In the event's zone when it has one.
 export interface SlotTime {
   start: string;
   end: string;
@@ -53,7 +54,7 @@ export interface EventRecord {
   organizerId: number;
   title: string;
   inlineMessageId: string | null;
-  timeZone: string; // IANA name; the slots' wall-clock times are in it
+  timeZone: string | null; // IANA name, only when the text named a zone; null: times as written
   slots: TimeSlot[]; // sorted by start
 }
 
@@ -139,8 +140,9 @@ function slotDurationMs(slot: SlotTime | undefined): number {
 }
 
 // --- Time zones ---
-// Slots keep the wall-clock time people wrote, in the event's zone. These turn that into a
-// real moment, for the message (Telegram shows it in each reader's zone) and for calendar links.
+// Slots keep the wall-clock time people wrote. When the text names a zone, these turn that into
+// a real moment, for the message (Telegram shows it in each reader's zone) and for calendar links.
+// Without a zone nothing is converted: 8 o'clock is 8 o'clock wherever you are.
 
 export function isValidTimeZone(timeZone: string): boolean {
   try {
@@ -151,9 +153,9 @@ export function isValidTimeZone(timeZone: string): boolean {
   }
 }
 
-// The IANA name for what the model wrote, or the default zone when it is not one.
-export function resolveTimeZone(name: string | null | undefined): string {
-  if (!name || !isValidTimeZone(name)) return DEFAULT_TIME_ZONE;
+// The IANA name for what the model wrote, or null when it is not one.
+export function resolveTimeZone(name: string | null | undefined): string | null {
+  if (!name || !isValidTimeZone(name)) return null;
   return new Intl.DateTimeFormat("en-US", { timeZone: name }).resolvedOptions().timeZone;
 }
 
@@ -192,14 +194,17 @@ export function zoneAbbreviation(timeZone: string, utcMs: number): string {
   return british || timeZone;
 }
 
-// "Sat 14 Dec 19:00 CET", for buttons and short notes, which can't show each reader's own time.
-export function shortWhen(dt: string, timeZone: string): string {
+// "Sat 14 Dec 19:00", plus the zone when there is one ("Sat 14 Dec 19:00 CET"), for buttons and
+// short notes, which can't show each reader's own time.
+export function shortWhen(dt: string, timeZone: string | null): string {
+  if (!timeZone) return shortDatetime(dt);
   return `${shortDatetime(dt)} ${zoneAbbreviation(timeZone, wallToUtcMs(dt, timeZone))}`;
 }
 
-// The zone's short name on a given day, for the time picker.
-function dayZoneName(day: string, timeZone: string): string {
-  return zoneAbbreviation(timeZone, wallToUtcMs(`${day.slice(0, 8)}T120000`, timeZone));
+// " (CET)" for the time picker when the event has a zone, else nothing.
+function pickerZone(day: string, timeZone: string | null): string {
+  if (!timeZone) return "";
+  return ` (${zoneAbbreviation(timeZone, wallToUtcMs(`${day.slice(0, 8)}T120000`, timeZone))})`;
 }
 
 // --- Event IDs ---
@@ -262,7 +267,7 @@ export class Store {
   }
 
   // The organizer is counted in for every time they wrote.
-  async createEvent(organizerId: number, title: string, times: SlotTime[], timeZone = DEFAULT_TIME_ZONE): Promise<EventRecord> {
+  async createEvent(organizerId: number, title: string, times: SlotTime[], timeZone: string | null = null): Promise<EventRecord> {
     const id = newEventId();
     await this.db.batch([
       this.db
@@ -412,7 +417,7 @@ interface ParsedEvent {
 }
 
 function buildSystemPrompt(reference: Date): string {
-  const today = new Intl.DateTimeFormat("en-US", { weekday: "long", year: "numeric", month: "long", day: "numeric", timeZone: DEFAULT_TIME_ZONE }).format(reference);
+  const today = new Intl.DateTimeFormat("en-US", { weekday: "long", year: "numeric", month: "long", day: "numeric", timeZone: HOME_TIME_ZONE }).format(reference);
   return `You turn the user's text into a calendar event. Today is ${today}.
 
 The user may give one time, or several alternative times for people to choose from.
@@ -423,9 +428,10 @@ Return ONLY a JSON object with these fields and nothing else:
 - "times": a list with one entry per time the user offers. Each entry has:
   - "start": the start as a local datetime in the format YYYY-MM-DDTHH:MM:SS (24-hour, no timezone).
   - "end": the end in the same format.
-- "time_zone": the IANA time zone name when the text says which zone or place the times are in,
-  such as "London time", "CET", "8pm EST" or "Tokyo time" (for example "Europe/London",
-  "Europe/Amsterdam", "America/New_York", "Asia/Tokyo"). Otherwise null.
+- "time_zone": the IANA time zone name, only when the text itself says which zone or place the
+  times are in, such as "London time", "CET", "8pm EST" or "Tokyo time" (for example
+  "Europe/London", "Europe/Amsterdam", "America/New_York", "Asia/Tokyo"). Otherwise null.
+  Never guess a zone the text does not name.
 
 Rules:
 - Resolve relative dates like "tomorrow", "next monday", or "in 3 days" into the real date using today's date above.
@@ -499,7 +505,7 @@ export function toSlotTimes(times: { start: string; end: string }[]): SlotTime[]
   return slots;
 }
 
-async function parseEventWithAI(ai: Ai, query: string): Promise<{ title: string; times: SlotTime[]; timeZone: string }> {
+async function parseEventWithAI(ai: Ai, query: string): Promise<{ title: string; times: SlotTime[]; timeZone: string | null }> {
   const parsed = await extractEvent(ai, query, new Date());
   return { title: parsed.title.trim() || "Event", times: toSlotTimes(parsed.times), timeZone: resolveTimeZone(parsed.timeZone) };
 }
@@ -601,7 +607,7 @@ function peopleIn(event: EventRecord): number[] {
 
 export interface MessageText {
   text: string;
-  entities: MessageEntity[];
+  entities?: MessageEntity[]; // only when the event has a zone
 }
 
 // Builds message text, keeping track of where the date_time entities go.
@@ -621,18 +627,22 @@ class MessageBuilder {
   }
 
   done(): MessageText {
-    return { text: this.text, entities: this.entities };
+    return { text: this.text, entities: this.entities.length > 0 ? this.entities : undefined };
   }
 }
 
-// A time in the message. Telegram apps show it in each reader's own time zone and language
-// ("wDt": weekday, long date, time; "t": time only). Older apps show the text instead,
-// which ends with the event's zone, like "Saturday the 14th of December 2026 19:00 to 21:00 CET".
-function addSlotTime(message: MessageBuilder, slot: SlotTime, timeZone: string): void {
-  const start = wallToUtcMs(slot.start, timeZone);
-  const end = wallToUtcMs(slot.end, timeZone);
+// A time in the message: "Saturday the 14th of December 2026 19:00 to 21:00".
+// With a zone, Telegram apps show it in each reader's own time zone and language ("wDt": weekday,
+// long date, time; "t": time only). Older apps show the text, which then ends with the zone ("21:00 CET").
+function addSlotTime(message: MessageBuilder, slot: SlotTime, timeZone: string | null): void {
   const sameDay = slot.start.slice(0, 8) === slot.end.slice(0, 8);
   const endText = sameDay ? clock(compactToMs(slot.end)) : formatDatetime(slot.end);
+  if (!timeZone) {
+    message.add(`${formatDatetime(slot.start)} to ${endText}`);
+    return;
+  }
+  const start = wallToUtcMs(slot.start, timeZone);
+  const end = wallToUtcMs(slot.end, timeZone);
   message
     .time(formatDatetime(slot.start), start, "wDt")
     .add(" to ")
@@ -669,13 +679,15 @@ function slotLabel(event: EventRecord, slot: TimeSlot): string {
   return count > 0 ? `${when} (${count} in)` : when;
 }
 
-// UTC times, so Google Calendar shows the event in the time zone of whoever opens the link.
-function utcCompact(dt: string, timeZone: string): string {
-  return `${msToCompact(wallToUtcMs(dt, timeZone))}Z`;
+// Without a zone the times go as written, so Google Calendar opens them at that clock time in
+// whatever zone the reader's calendar uses. With a zone they go in UTC, so the calendar converts
+// them to the reader's zone.
+function calendarTime(dt: string, timeZone: string | null): string {
+  return timeZone ? `${msToCompact(wallToUtcMs(dt, timeZone))}Z` : stripZ(dt);
 }
 
-export function googleCalendarUrl(title: string, time: SlotTime, emails: string[], timeZone: string): string {
-  const dates = `${utcCompact(time.start, timeZone)}/${utcCompact(time.end, timeZone)}`;
+export function googleCalendarUrl(title: string, time: SlotTime, emails: string[], timeZone: string | null): string {
+  const dates = `${calendarTime(time.start, timeZone)}/${calendarTime(time.end, timeZone)}`;
   let url = `https://calendar.google.com/calendar/render?action=TEMPLATE&text=${encodeURIComponent(title)}&dates=${dates}`;
   if (emails.length > 0) url += `&add=${encodeURIComponent(emails.join(","))}`;
   return url;
@@ -735,8 +747,8 @@ export interface View {
 
 // Starts a few days before the first time so the event's own days are in view, never before today.
 export function pickerStartDay(event: EventRecord, around?: string, now = Date.now()): string {
-  const today = dayToMs(todayDay(now, event.timeZone));
-  const anchor = around ?? event.slots[0]?.start ?? todayDay(now, event.timeZone);
+  const today = dayToMs(todayDay(now, event.timeZone ?? HOME_TIME_ZONE));
+  const anchor = around ?? event.slots[0]?.start ?? msToDay(today);
   return msToDay(Math.max(today, dayToMs(anchor) - 3 * DAY_MS));
 }
 
@@ -745,7 +757,7 @@ function cancelButton(event: EventRecord): InlineKeyboardButton {
 }
 
 export function dayPickerView(event: EventRecord, from: string, now = Date.now()): View {
-  const today = dayToMs(todayDay(now, event.timeZone));
+  const today = dayToMs(todayDay(now, event.timeZone ?? HOME_TIME_ZONE));
   const start = Math.max(dayToMs(from), today);
   const taken = new Set(event.slots.map((s) => s.start.slice(0, 8)));
   const days = Array.from({ length: 7 }, (_, i) => start + i * DAY_MS);
@@ -770,13 +782,13 @@ export function hourPickerView(event: EventRecord, day: string, now = Date.now()
   const rows: Keyboard = [];
   for (let i = 0; i < hours.length; i += 4) rows.push(hours.slice(i, i + 4));
   rows.push([{ text: "◀ Other day", callback_data: `pw:${event.id}:${pickerStartDay(event, day, now)}` }, cancelButton(event)]);
-  return { hint: `🕒 New time on ${formatDay(day)}: pick the hour (${dayZoneName(day, event.timeZone)}).`, keyboard: rows };
+  return { hint: `🕒 New time on ${formatDay(day)}: pick the hour${pickerZone(day, event.timeZone)}.`, keyboard: rows };
 }
 
 export function minutePickerView(event: EventRecord, day: string, hour: number): View {
   const hh = pad2(hour);
   return {
-    hint: `🕒 New time on ${formatDay(day)}: pick the minutes (${dayZoneName(day, event.timeZone)}).`,
+    hint: `🕒 New time on ${formatDay(day)}: pick the minutes${pickerZone(day, event.timeZone)}.`,
     keyboard: [
       [0, 15, 30, 45].map((m) => ({ text: `${hh}:${pad2(m)}`, callback_data: `pm:${event.id}:${day}:${hh}${pad2(m)}` })),
       [{ text: "◀ Other hour", callback_data: `pd:${event.id}:${day}` }, cancelButton(event)],
