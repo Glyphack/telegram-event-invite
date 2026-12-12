@@ -21,6 +21,15 @@ the people who are in for that time as guests.
 
 Everything happens on the message in the group. While someone is picking, everyone sees the picker buttons.
 
+### Editing
+
+Only the organizer can edit. Everyone sees the `Edit` button (Telegram shows everyone the same buttons), and anyone
+else who taps it gets a pop-up saying only the organizer can edit. `Edit` turns the buttons into: one button per
+time to remove it (with its votes; the last time can't be removed), `Add a time` (the same picker as
+`Suggest a time`), and `Time zone`, a short list of zones plus `No zone` (`EDIT_TIME_ZONES` in `src/index.ts`).
+Changing the zone keeps the clock times: 19:00 stays 19:00, in the new zone. Moving a time is adding the new one
+and removing the old one.
+
 ### Time zones
 
 Times stay as written. `@tinyinvitebot dinner saturday at 8` is 8 o'clock with no zone: the message says 20:00, and

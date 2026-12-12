@@ -24,6 +24,8 @@ import {
   hourPickerView,
   minutePickerView,
   calendarView,
+  editView,
+  zoneView,
   pickerStartDay,
   handleUpdate,
   type EventRecord,
@@ -124,6 +126,17 @@ describe("event store", () => {
     expect(loaded.slots[1].voters.map((v) => v.userId)).toEqual([10]);
   });
 
+  it("removes a time with its votes, and changes the zone", async () => {
+    const event = await store.createEvent(10, "Dinner", [SAT_7PM, SUN_8PM]);
+    await store.removeSlot(event.id, event.slots[0].id);
+    await store.setTimeZone(event.id, "Europe/London");
+    const loaded = (await store.getEvent(event.id))!;
+    expect(loaded.slots.map((s) => s.start)).toEqual([SUN_8PM.start]);
+    expect(loaded.timeZone).toBe("Europe/London");
+    const votes = await testEnv.DB.prepare("SELECT COUNT(*) AS n FROM slot_votes WHERE slot_id = ?").bind(event.slots[0].id).first<{ n: number }>();
+    expect(votes?.n).toBe(0);
+  });
+
   it("links the inline message only once", async () => {
     const event = await store.createEvent(10, "Dinner", [SAT_7PM]);
     await store.linkInlineMessage(event.id, "msg1");
@@ -176,6 +189,16 @@ describe("parseCallback", () => {
     expect(parseCallback("pd:abc:20261219")).toEqual({ action: "pd", eventId: "abc", day: "20261219" });
     expect(parseCallback("ph:abc:20261219:19")).toEqual({ action: "ph", eventId: "abc", day: "20261219", hour: 19 });
     expect(parseCallback("pm:abc:20261219:1930")).toEqual({ action: "pm", eventId: "abc", day: "20261219", hour: 19, minute: 30 });
+  });
+
+  it("parses the edit buttons, accepting only real time zones", () => {
+    expect(parseCallback("e:abc")).toEqual({ action: "e", eventId: "abc" });
+    expect(parseCallback("ez:abc")).toEqual({ action: "ez", eventId: "abc" });
+    expect(parseCallback("er:abc:7")).toEqual({ action: "er", eventId: "abc", slotId: 7 });
+    expect(parseCallback("zs:abc:America/New_York")).toEqual({ action: "zs", eventId: "abc", timeZone: "America/New_York" });
+    expect(parseCallback("zs:abc:-")).toEqual({ action: "zs", eventId: "abc", timeZone: null });
+    expect(parseCallback("zs:abc:Mars/Base")).toBeNull();
+    expect(parseCallback("zs:abc")).toBeNull();
   });
 
   it("parses buttons of messages sent before time slots", () => {
@@ -407,7 +430,10 @@ describe("event keyboard", () => {
     expect(kb[0].map((b) => b.text)).toEqual(["I'm in", "I'm out"]);
     expect(kb[0][0].callback_data).toBe("y:ev1234567X:1");
     expect(kb[0][1].callback_data).toBe("n:ev1234567X");
-    expect(kb[1][0]).toEqual({ text: "Suggest another time", callback_data: "s:ev1234567X" });
+    expect(kb[1]).toEqual([
+      { text: "Suggest another time", callback_data: "s:ev1234567X" },
+      { text: "Edit", callback_data: "e:ev1234567X" },
+    ]);
     expect(kb[2][0].text).toBe("Save to Google Calendar");
     expect(kb[2][0].url).toContain("add=a%40b.com");
     expect(kb[2][1]).toEqual({ text: "Set your email", url: "https://t.me/tinyinvitebot?start=set_email" });
@@ -417,7 +443,7 @@ describe("event keyboard", () => {
     const kb = eventKeyboard(makeEvent([{ ...SAT_7PM, voters: [[10, null], [20, null]] }, { ...SUN_8PM }]));
     expect(kb[0]).toEqual([{ text: "Sat 19 Dec 19:00 (2 in)", callback_data: "t:ev1234567X:1" }]);
     expect(kb[1]).toEqual([{ text: "Sun 20 Dec 20:00", callback_data: "t:ev1234567X:2" }]);
-    expect(kb[2].map((b) => b.text)).toEqual(["I'm out", "Suggest a time"]);
+    expect(kb[2].map((b) => b.text)).toEqual(["I'm out", "Suggest a time", "Edit"]);
     expect(kb[3][0]).toEqual({ text: "Save to Google Calendar", callback_data: "c:ev1234567X" });
   });
 
@@ -436,7 +462,14 @@ describe("event keyboard", () => {
   it("keeps every callback within Telegram's 64 bytes", () => {
     const event = makeEvent([{ ...SAT_7PM }, { ...SUN_8PM }]);
     event.slots[1].id = 2_147_483_647;
-    const views = [eventKeyboard(event), dayPickerView(event, "20261219").keyboard, hourPickerView(event, "20261219").keyboard, minutePickerView(event, "20261219", 23).keyboard];
+    const views = [
+      eventKeyboard(event),
+      dayPickerView(event, "20261219").keyboard,
+      hourPickerView(event, "20261219").keyboard,
+      minutePickerView(event, "20261219", 23).keyboard,
+      editView(event).keyboard,
+      zoneView(event).keyboard,
+    ];
     for (const b of views.flatMap(allButtons)) {
       if (b.callback_data) expect(new TextEncoder().encode(b.callback_data).length).toBeLessThanOrEqual(64);
     }
@@ -459,6 +492,34 @@ describe("calendar picker", () => {
     const view = calendarView(makeEvent([{ ...SAT_7PM }, { ...SUN_8PM }]));
     expect(view.keyboard).toHaveLength(3);
     expect(view.keyboard[2]).toEqual([{ text: "◀ Back", callback_data: "x:ev1234567X" }]);
+  });
+});
+
+describe("edit views", () => {
+  it("offers each time to remove, adding a time, the zone and Done", () => {
+    const view = editView(makeEvent([{ ...SAT_7PM }, { ...SUN_8PM }], "Europe/London"));
+    expect(view.keyboard).toEqual([
+      [{ text: "✕ Sat 19 Dec 19:00 GMT", callback_data: "er:ev1234567X:1" }],
+      [{ text: "✕ Sun 20 Dec 20:00 GMT", callback_data: "er:ev1234567X:2" }],
+      [
+        { text: "Add a time", callback_data: "s:ev1234567X" },
+        { text: "Time zone: London (GMT)", callback_data: "ez:ev1234567X" },
+      ],
+      [{ text: "◀ Done", callback_data: "x:ev1234567X" }],
+    ]);
+    expect(editView(makeEvent([{ ...SAT_7PM }])).keyboard[1][1].text).toBe("Time zone: none");
+  });
+
+  it("lists the zones two per row and marks the current one", () => {
+    const view = zoneView(makeEvent([{ ...SAT_7PM }], "America/New_York"));
+    expect(view.keyboard[0]).toEqual([
+      { text: "No zone", callback_data: "zs:ev1234567X:-" },
+      { text: "London (GMT)", callback_data: "zs:ev1234567X:Europe/London" },
+    ]);
+    expect(view.keyboard.flat().filter((b) => b.text.startsWith("✓ ")).map((b) => b.text)).toEqual(["✓ New York (EST)"]);
+    expect(view.keyboard.at(-1)).toEqual([{ text: "◀ Back", callback_data: "e:ev1234567X" }]);
+    expect(view.hint).toBe("🌐 Pick the time zone for these times. 19:00 stays 19:00, in the zone you pick.");
+    expect(zoneView(makeEvent([{ ...SAT_7PM }])).keyboard[0][0].text).toBe("✓ No zone");
   });
 });
 
@@ -773,7 +834,7 @@ describe("flows", () => {
     expect(edit.text).toContain("🕒 New time: pick a day");
     expect(edit.keyboard[0][0].callback_data).toMatch(new RegExp(`^pd:${event.id}:\\d{8}$`));
     expect(edit.keyboard.at(-1)).toEqual([{ text: "✕ Cancel", callback_data: `x:${event.id}` }]);
-    expect(tg.last("answerCallbackQuery")!.args).toEqual(["cb"]);
+    expect(tg.last("answerCallbackQuery")!.args[1]).toBeUndefined(); // answered, with no pop-up
 
     await tap(bob, `pd:${event.id}:20261220`);
     expect(lastEdit().text).toContain("🕒 New time on Sunday the 20th of December 2026: pick the hour.");
@@ -874,6 +935,69 @@ describe("flows", () => {
   it("keeps times as written when the model names a zone that doesn't exist", async () => {
     const event = await createViaInline([{ start: "2026-12-19T19:00:00", end: "2026-12-19T20:00:00" }], "Middle/Earth");
     expect(event.timeZone).toBeNull();
+  });
+
+  it("lets only the organizer edit", async () => {
+    const event = await createViaInline([
+      { start: "2026-12-19T19:00:00", end: "2026-12-19T20:00:00" },
+      { start: "2026-12-20T20:00:00", end: "2026-12-20T21:00:00" },
+    ]);
+    for (const data of [`e:${event.id}`, `er:${event.id}:${event.slots[0].id}`, `zs:${event.id}:Asia/Tokyo`]) {
+      await tap(bob, data);
+      expect(tg.last("answerCallbackQuery")!.args).toEqual(["cb", "Only Alice can edit this event.", true]);
+    }
+    expect(tg.of("editMessageText")).toHaveLength(0);
+    const loaded = (await store.getEvent(event.id))!;
+    expect(loaded.slots).toHaveLength(2);
+    expect(loaded.timeZone).toBeNull();
+  });
+
+  it("lets the organizer remove a time, with its votes, but not the last one", async () => {
+    const event = await createViaInline([
+      { start: "2026-12-19T19:00:00", end: "2026-12-19T20:00:00" },
+      { start: "2026-12-20T20:00:00", end: "2026-12-20T21:00:00" },
+    ]);
+    const [sat, sun] = event.slots;
+    await tap(bob, `t:${event.id}:${sat.id}`);
+
+    await tap(alice, `e:${event.id}`);
+    expect(lastEdit().text).toContain("✏️ Editing.");
+    await tap(alice, `er:${event.id}:${sat.id}`);
+    expect(tg.last("answerCallbackQuery")!.args[1]).toBe("Removed Sat 19 Dec 19:00");
+    const loaded = (await store.getEvent(event.id))!;
+    expect(loaded.slots.map((s) => s.id)).toEqual([sun.id]);
+    expect(lastEdit().text).toContain("Attendees: Alice\n\n✏️ Editing.");
+    expect(texts(lastEdit().keyboard)[0]).toEqual(["✕ Sun 20 Dec 20:00"]);
+
+    await tap(alice, `er:${event.id}:${sun.id}`);
+    expect(tg.last("answerCallbackQuery")!.args).toEqual(["cb", "An event needs at least one time. Add the new time first, then remove this one.", true]);
+    expect((await store.getEvent(event.id))!.slots).toHaveLength(1);
+
+    await tap(alice, `x:${event.id}`);
+    expect(texts(lastEdit().keyboard)[0]).toEqual(["I'm in", "I'm out"]);
+  });
+
+  it("lets the organizer change the time zone, keeping the clock times", async () => {
+    const event = await createViaInline([{ start: "2026-12-19T19:00:00", end: "2026-12-19T20:00:00" }]);
+    await tap(alice, `ez:${event.id}`);
+    expect(lastEdit().text).toContain("🌐 Pick the time zone");
+
+    await tap(alice, `zs:${event.id}:America/New_York`);
+    expect(tg.last("answerCallbackQuery")!.args[1]).toBe("Times are now in New York (EST).");
+    let loaded = (await store.getEvent(event.id))!;
+    expect(loaded.timeZone).toBe("America/New_York");
+    expect(loaded.slots[0].start).toBe("20261219T190000");
+    let edit = lastEdit();
+    expect(edit.text).toContain("19:00 to 20:00 EST");
+    expect(edit.entities![0].unix_time).toBe(Date.UTC(2026, 11, 20, 0) / 1000);
+    expect(texts(edit.keyboard)[1]).toEqual(["Add a time", "Time zone: New York (EST)"]);
+
+    await tap(alice, `zs:${event.id}:-`);
+    expect(tg.last("answerCallbackQuery")!.args[1]).toBe("Times now have no zone.");
+    loaded = (await store.getEvent(event.id))!;
+    expect(loaded.timeZone).toBeNull();
+    edit = lastEdit();
+    expect(edit.entities).toBeUndefined();
   });
 
   it("upgrades a message sent before time slots on the first tap", async () => {
