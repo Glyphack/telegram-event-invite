@@ -21,6 +21,15 @@ the people who are in for that time as guests.
 
 Everything happens on the message in the group. While someone is picking, everyone sees the picker buttons.
 
+### Time zones
+
+Times are in Amsterdam time (`DEFAULT_TIME_ZONE` in `src/index.ts`) unless the text names another zone, like
+`@tinyinvitebot call friday 7pm London time`. The message shows every time in each reader's own time zone, using
+Telegram's date and time formatting; Telegram apps too old for that show the time as written, followed by the
+zone (`19:00 to 20:00 CET`). Buttons, pop-ups and the time picker can't be shown per reader, so they name the
+event's zone (`Sat 19 Dec 19:00 CET`). Google Calendar links are in UTC, so the calendar shows each person the
+event in their own zone.
+
 ## Setup
 
 Create a bot with [BotFather](https://t.me/BotFather).
