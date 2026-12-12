@@ -89,28 +89,28 @@ const API_BASE = "https://api.telegram.org/bot";
 export class TelegramClient {
   constructor(private token: string) {}
 
-  async sendMessage(chatId: number, text: string, replyMarkup?: ReplyMarkup): Promise<void> {
-    await fetch(`${API_BASE}${this.token}/sendMessage`, {
+  // Telegram answers every call with ok and, when it refuses, a description of why.
+  private async call<T>(method: string, body: object): Promise<T | undefined> {
+    const res = await fetch(`${API_BASE}${this.token}/${method}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ chat_id: chatId, text, reply_markup: replyMarkup }),
+      body: JSON.stringify(body),
     });
+    const data = (await res.json()) as { ok: boolean; result?: T; description?: string };
+    if (!data.ok) console.error(`Telegram ${method} failed: ${data.description}`);
+    return data.result;
+  }
+
+  async sendMessage(chatId: number, text: string, replyMarkup?: ReplyMarkup): Promise<void> {
+    await this.call("sendMessage", { chat_id: chatId, text, reply_markup: replyMarkup });
   }
 
   async answerInlineQuery(inlineQueryId: string, results: InlineQueryResultArticle[]): Promise<void> {
-    await fetch(`${API_BASE}${this.token}/answerInlineQuery`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ inline_query_id: inlineQueryId, results, cache_time: 0, is_personal: true }),
-    });
+    await this.call("answerInlineQuery", { inline_query_id: inlineQueryId, results, cache_time: 0, is_personal: true });
   }
 
   async answerCallbackQuery(callbackQueryId: string, text?: string, showAlert?: boolean): Promise<void> {
-    await fetch(`${API_BASE}${this.token}/answerCallbackQuery`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ callback_query_id: callbackQueryId, text, show_alert: showAlert }),
-    });
+    await this.call("answerCallbackQuery", { callback_query_id: callbackQueryId, text, show_alert: showAlert });
   }
 
   async editMessageText(
@@ -119,21 +119,11 @@ export class TelegramClient {
     replyMarkup?: { inline_keyboard: InlineKeyboardButton[][] },
     entities?: MessageEntity[],
   ): Promise<void> {
-    await fetch(`${API_BASE}${this.token}/editMessageText`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ inline_message_id: inlineMessageId, text, reply_markup: replyMarkup, entities }),
-    });
+    await this.call("editMessageText", { inline_message_id: inlineMessageId, text, reply_markup: replyMarkup, entities });
   }
 
   async getChat(userId: number): Promise<TelegramChat> {
-    const res = await fetch(`${API_BASE}${this.token}/getChat`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ chat_id: userId }),
-    });
-    const data = (await res.json()) as { result: TelegramChat };
-    return data.result;
+    return (await this.call<TelegramChat>("getChat", { chat_id: userId }))!;
   }
 
   async setWebhook(webhookUrl: string): Promise<Response> {
