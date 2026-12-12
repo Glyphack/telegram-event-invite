@@ -8,11 +8,26 @@ import {
   type TelegramUser,
   type InlineQueryResultArticle,
   type InlineKeyboardButton,
+  type MessageEntity,
 } from "./telegram";
 
 const DEBUG = true;
 const BOT_USERNAME = "tinyinvitebot";
 export const MAX_SLOTS = 8;
+// Only used to work out what day it is, for "tomorrow" and the time picker. Times without a
+// zone in the text stay as written and are never converted.
+const HOME_TIME_ZONE = "Europe/Amsterdam";
+// The zones the organizer can pick when editing an event. Buttons can't take typed text, so it's a short list.
+export const EDIT_TIME_ZONES = [
+  "Europe/London",
+  "Europe/Amsterdam",
+  "America/New_York",
+  "America/Los_Angeles",
+  "Asia/Dubai",
+  "Asia/Kolkata",
+  "Asia/Tokyo",
+  "Australia/Sydney",
+];
 
 export interface Env {
   DB: D1Database;
@@ -28,7 +43,7 @@ export interface User {
   updatedAt: string;
 }
 
-// Floating local wall-clock times, YYYYMMDDTHHmmSS (no timezone).
+// Wall-clock times as written, YYYYMMDDTHHmmSS. In the event's zone when it has one.
 export interface SlotTime {
   start: string;
   end: string;
@@ -50,6 +65,7 @@ export interface EventRecord {
   organizerId: number;
   title: string;
   inlineMessageId: string | null;
+  timeZone: string | null; // IANA name, only when the text named a zone; null: times as written
   slots: TimeSlot[]; // sorted by start
 }
 
@@ -88,8 +104,9 @@ function msToDay(ms: number): string {
   return msToCompact(ms).slice(0, 8);
 }
 
-export function todayDay(now = Date.now()): string {
-  return msToDay(now);
+// Today in the given zone.
+export function todayDay(now = Date.now(), timeZone = "UTC"): string {
+  return msToDay(now + zoneOffsetMs(timeZone, now));
 }
 
 export function isoToCompact(iso: string): string {
@@ -127,16 +144,87 @@ export function shortDatetime(dt: string): string {
   return `${shortDay(ms)} ${clock(ms)}`;
 }
 
-// "Saturday the 14th of December 2026 19:00 to 21:00"
-export function formatSlot(slot: SlotTime): string {
-  const sameDay = slot.start.slice(0, 8) === slot.end.slice(0, 8);
-  return `${formatDatetime(slot.start)} to ${sameDay ? clock(compactToMs(slot.end)) : formatDatetime(slot.end)}`;
-}
-
 function slotDurationMs(slot: SlotTime | undefined): number {
   if (!slot) return 60 * 60_000;
   const ms = compactToMs(slot.end) - compactToMs(slot.start);
   return ms > 0 ? ms : 60 * 60_000;
+}
+
+// --- Time zones ---
+// Slots keep the wall-clock time people wrote. When the text names a zone, these turn that into
+// a real moment, for the message (Telegram shows it in each reader's zone) and for calendar links.
+// Without a zone nothing is converted: 8 o'clock is 8 o'clock wherever you are.
+
+export function isValidTimeZone(timeZone: string): boolean {
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// The IANA name for what the model wrote, or null when it is not one.
+export function resolveTimeZone(name: string | null | undefined): string | null {
+  if (!name || !isValidTimeZone(name)) return null;
+  return new Intl.DateTimeFormat("en-US", { timeZone: name }).resolvedOptions().timeZone;
+}
+
+// How far the zone's clock is ahead of UTC at that moment.
+function zoneOffsetMs(timeZone: string, utcMs: number): number {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    hourCycle: "h23",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  }).formatToParts(new Date(utcMs));
+  const part = (type: Intl.DateTimeFormatPartTypes) => Number(parts.find((p) => p.type === type)?.value);
+  const wall = Date.UTC(part("year"), part("month") - 1, part("day"), part("hour"), part("minute"), part("second"));
+  return wall - Math.floor(utcMs / 1000) * 1000; // the parts have no milliseconds
+}
+
+// The moment a wall-clock time in a zone happens. A time skipped by a clock change moves an hour later.
+export function wallToUtcMs(dt: string, timeZone: string): number {
+  const wall = compactToMs(dt);
+  const guess = wall - zoneOffsetMs(timeZone, wall);
+  return wall - zoneOffsetMs(timeZone, guess);
+}
+
+// "CET", "BST" or "EST" when there is a common short name, else an offset like "GMT+9".
+export function zoneAbbreviation(timeZone: string, utcMs: number): string {
+  const name = (locale: string) =>
+    new Intl.DateTimeFormat(locale, { timeZone, timeZoneName: "short" }).formatToParts(new Date(utcMs)).find((p) => p.type === "timeZoneName")?.value ?? "";
+  const british = name("en-GB");
+  if (/^[A-Z]{2,5}$/.test(british)) return british;
+  const american = name("en-US");
+  if (/^[A-Z]{2,5}$/.test(american)) return american;
+  return british || timeZone;
+}
+
+// The zone's short name at a wall-clock time in it ("CET" in winter, "CEST" in summer).
+function zoneAt(timeZone: string, dt: string): string {
+  return zoneAbbreviation(timeZone, wallToUtcMs(dt, timeZone));
+}
+
+// "Sat 14 Dec 19:00", plus the zone when there is one ("Sat 14 Dec 19:00 CET"), for buttons and
+// short notes, which can't show each reader's own time.
+export function shortWhen(dt: string, timeZone: string | null): string {
+  return timeZone ? `${shortDatetime(dt)} ${zoneAt(timeZone, dt)}` : shortDatetime(dt);
+}
+
+// " (CET)" for the time picker when the event has a zone, else nothing.
+function pickerZone(day: string, timeZone: string | null): string {
+  return timeZone ? ` (${zoneAt(timeZone, `${day.slice(0, 8)}T120000`)})` : "";
+}
+
+// "London (GMT)", named as at the event's first time.
+export function zoneLabel(event: EventRecord, timeZone: string): string {
+  const city = (timeZone.split("/").pop() ?? timeZone).replace(/_/g, " ");
+  return `${city} (${zoneAt(timeZone, event.slots[0].start)})`;
 }
 
 // --- Event IDs ---
@@ -156,6 +244,7 @@ interface EventRow {
   organizer_id: number;
   title: string;
   inline_message_id: string | null;
+  time_zone: string | null;
 }
 
 interface SlotRow {
@@ -198,10 +287,12 @@ export class Store {
   }
 
   // The organizer is counted in for every time they wrote.
-  async createEvent(organizerId: number, title: string, times: SlotTime[]): Promise<EventRecord> {
+  async createEvent(organizerId: number, title: string, times: SlotTime[], timeZone: string | null = null): Promise<EventRecord> {
     const id = newEventId();
     await this.db.batch([
-      this.db.prepare("INSERT INTO events (id, organizer_id, title) VALUES (?, ?, ?)").bind(id, organizerId, title),
+      this.db
+        .prepare("INSERT INTO events (id, organizer_id, title, time_zone) VALUES (?, ?, ?, ?)")
+        .bind(id, organizerId, title, timeZone),
       ...times.map((t) =>
         this.db
           .prepare("INSERT OR IGNORE INTO time_slots (event_id, starts_at, ends_at) VALUES (?, ?, ?)")
@@ -216,7 +307,7 @@ export class Store {
 
   async getEvent(id: string): Promise<EventRecord | null> {
     const [events, slots, votes] = await this.db.batch<unknown>([
-      this.db.prepare("SELECT id, organizer_id, title, inline_message_id FROM events WHERE id = ?").bind(id),
+      this.db.prepare("SELECT id, organizer_id, title, inline_message_id, time_zone FROM events WHERE id = ?").bind(id),
       this.db
         .prepare("SELECT id, starts_at, ends_at, suggested_by FROM time_slots WHERE event_id = ? ORDER BY starts_at, id")
         .bind(id),
@@ -238,6 +329,7 @@ export class Store {
       organizerId: event.organizer_id,
       title: event.title,
       inlineMessageId: event.inline_message_id,
+      timeZone: resolveTimeZone(event.time_zone),
       slots: (slots.results as SlotRow[]).map((s) => ({
         id: s.id,
         start: s.starts_at,
@@ -292,6 +384,18 @@ export class Store {
       .run();
   }
 
+  async removeSlot(eventId: string, slotId: number): Promise<void> {
+    await this.db.batch([
+      this.db.prepare("DELETE FROM slot_votes WHERE slot_id = ?").bind(slotId),
+      this.db.prepare("DELETE FROM time_slots WHERE id = ? AND event_id = ?").bind(slotId, eventId),
+    ]);
+  }
+
+  // The slots keep their clock times, which now mean that time in the new zone.
+  async setTimeZone(eventId: string, timeZone: string | null): Promise<void> {
+    await this.db.prepare("UPDATE events SET time_zone = ? WHERE id = ?").bind(timeZone, eventId).run();
+  }
+
   // Every inline query stores a draft event; the ones nobody sent or touched go after 30 days.
   async deleteStaleDrafts(): Promise<void> {
     await this.db
@@ -341,10 +445,11 @@ type RunChatModel = (model: string, inputs: ChatCompletionsMessagesInput) => Pro
 interface ParsedEvent {
   title: string;
   times: { start: string; end: string }[]; // ISO local datetimes, as the model wrote them
+  timeZone: string | null; // as the model wrote it, checked later
 }
 
 function buildSystemPrompt(reference: Date): string {
-  const today = new Intl.DateTimeFormat("en-US", { weekday: "long", year: "numeric", month: "long", day: "numeric", timeZone: "UTC" }).format(reference);
+  const today = new Intl.DateTimeFormat("en-US", { weekday: "long", year: "numeric", month: "long", day: "numeric", timeZone: HOME_TIME_ZONE }).format(reference);
   return `You turn the user's text into a calendar event. Today is ${today}.
 
 The user may give one time, or several alternative times for people to choose from.
@@ -355,6 +460,10 @@ Return ONLY a JSON object with these fields and nothing else:
 - "times": a list with one entry per time the user offers. Each entry has:
   - "start": the start as a local datetime in the format YYYY-MM-DDTHH:MM:SS (24-hour, no timezone).
   - "end": the end in the same format.
+- "time_zone": the IANA time zone name, only when the text itself says which zone or place the
+  times are in, such as "London time", "CET", "8pm EST" or "Tokyo time" (for example
+  "Europe/London", "Europe/Amsterdam", "America/New_York", "Asia/Tokyo"). Otherwise null.
+  Never guess a zone the text does not name.
 
 Rules:
 - Resolve relative dates like "tomorrow", "next monday", or "in 3 days" into the real date using today's date above.
@@ -378,7 +487,8 @@ export function parseModelEvent(raw: unknown): ParsedEvent {
     .filter((t): t is Record<string, unknown> => typeof t === "object" && t !== null && typeof (t as Record<string, unknown>).start === "string")
     .map((t) => ({ start: t.start as string, end: typeof t.end === "string" ? t.end : "" }));
   if (times.length === 0) throw new Error("model returned no start time");
-  return { title: typeof obj.title === "string" ? obj.title : "", times };
+  const timeZone = typeof obj.time_zone === "string" && obj.time_zone.trim() ? obj.time_zone.trim() : null;
+  return { title: typeof obj.title === "string" ? obj.title : "", times, timeZone };
 }
 
 async function extractEvent(ai: Ai, query: string, reference: Date): Promise<ParsedEvent> {
@@ -427,9 +537,9 @@ export function toSlotTimes(times: { start: string; end: string }[]): SlotTime[]
   return slots;
 }
 
-async function parseEventWithAI(ai: Ai, query: string): Promise<{ title: string; times: SlotTime[] }> {
+async function parseEventWithAI(ai: Ai, query: string): Promise<{ title: string; times: SlotTime[]; timeZone: string | null }> {
   const parsed = await extractEvent(ai, query, new Date());
-  return { title: parsed.title.trim() || "Event", times: toSlotTimes(parsed.times) };
+  return { title: parsed.title.trim() || "Event", times: toSlotTimes(parsed.times), timeZone: resolveTimeZone(parsed.timeZone) };
 }
 
 // --- Callback data ---
@@ -445,12 +555,17 @@ async function parseEventWithAI(ai: Ai, query: string): Promise<{ title: string;
 //   pm:<event>:<day>:<HHmm>    picker: time chosen, add it
 //   c:<event>          save to calendar: the buttons turn into one calendar link per time
 //   x:<event>          back to the usual buttons
+//   e:<event>          edit (organizer only): the buttons turn into the edit view
+//   er:<event>:<slot>  edit: remove a time
+//   ez:<event>         edit: show the time zones
+//   zs:<event>:<zone>  edit: set the time zone (an IANA name, or - for none)
 // Older messages use y|n:<title>:<start epoch>:<end epoch>:<organizer>.
 
 export type Callback =
   | { action: "legacy"; vote: "y" | "n"; title: string; time: SlotTime; organizerId: number }
-  | { action: "y" | "t"; eventId: string; slotId: number }
-  | { action: "n" | "s" | "c" | "x"; eventId: string }
+  | { action: "y" | "t" | "er"; eventId: string; slotId: number }
+  | { action: "n" | "s" | "c" | "x" | "e" | "ez"; eventId: string }
+  | { action: "zs"; eventId: string; timeZone: string | null }
   | { action: "pw" | "pd"; eventId: string; day: string }
   | { action: "ph"; eventId: string; day: string; hour: number }
   | { action: "pm"; eventId: string; day: string; hour: number; minute: number };
@@ -478,7 +593,8 @@ export function parseCallback(data: string): Callback | null {
 
   switch (action) {
     case "y":
-    case "t": {
+    case "t":
+    case "er": {
       const slotId = Number(parts[2]);
       return parts.length === 3 && Number.isInteger(slotId) ? { action, eventId, slotId } : null;
     }
@@ -486,7 +602,14 @@ export function parseCallback(data: string): Callback | null {
     case "s":
     case "c":
     case "x":
+    case "e":
+    case "ez":
       return parts.length === 2 ? { action, eventId } : null;
+    case "zs": {
+      // "-" is no zone; anything else must be a real one.
+      const timeZone = parts[2] === "-" ? null : resolveTimeZone(parts[2]);
+      return parts.length === 3 && (timeZone || parts[2] === "-") ? { action, eventId, timeZone } : null;
+    }
     case "pw":
     case "pd":
       return parts.length === 3 && DAY_RE.test(parts[2]) ? { action, eventId, day: parts[2] } : null;
@@ -508,6 +631,17 @@ export function parseCallback(data: string): Callback | null {
 
 // --- Rendering ---
 
+function isFull(event: EventRecord): boolean {
+  return event.slots.length >= MAX_SLOTS;
+}
+
+// Lays buttons out a few per row.
+function inRows(buttons: InlineKeyboardButton[], perRow: number): Keyboard {
+  const rows: Keyboard = [];
+  for (let i = 0; i < buttons.length; i += perRow) rows.push(buttons.slice(i, i + perRow));
+  return rows;
+}
+
 type Names = Map<number, string>;
 type Keyboard = InlineKeyboardButton[][];
 
@@ -527,29 +661,89 @@ function peopleIn(event: EventRecord): number[] {
   return [...new Set([...attendeeIds(event), ...suggesters])];
 }
 
-export function eventText(event: EventRecord, names: Names): string {
-  const attendees = attendeeIds(event).map((id) => nameOf(names, id));
-  const attendeeLine = attendees.length > 0 ? attendees.join(", ") : "No RSVPs yet";
+export interface MessageText {
+  text: string;
+  entities?: MessageEntity[]; // only when the event has a zone
+}
 
-  if (event.slots.length === 1) {
-    return `📅 ${event.title}\n${formatSlot(event.slots[0])}\n\nAttendees: ${attendeeLine}`;
+// Builds message text, keeping track of where the date_time entities go.
+class MessageBuilder {
+  text = "";
+  entities: MessageEntity[] = [];
+
+  add(part: string): this {
+    this.text += part;
+    return this;
   }
 
-  const slotLines = event.slots.map((slot) => {
-    const by = slot.suggestedBy === null ? "" : ` (suggested by ${nameOf(names, slot.suggestedBy)})`;
-    const voters = slot.voters.length > 0 ? `✅ ${slot.voters.map((v) => nameOf(names, v.userId)).join(", ")}` : "No one yet";
-    return `• ${formatSlot(slot)}${by}\n   ${voters}`;
-  });
-  return `📅 ${event.title}\n\nWhich times work? Tap the ones you can make.\n\n${slotLines.join("\n")}\n\nAttendees: ${attendeeLine}`;
+  // Telegram counts offsets in UTF-16 code units, the same as JavaScript string lengths.
+  time(part: string, utcMs: number, format: string): this {
+    this.entities.push({ type: "date_time", offset: this.text.length, length: part.length, unix_time: Math.floor(utcMs / 1000), date_time_format: format });
+    return this.add(part);
+  }
+
+  done(): MessageText {
+    return { text: this.text, entities: this.entities.length > 0 ? this.entities : undefined };
+  }
 }
 
-function slotLabel(slot: TimeSlot): string {
+// A time in the message: "Saturday the 14th of December 2026 19:00 to 21:00".
+// With a zone, Telegram apps show it in each reader's own time zone and language ("wDt": weekday,
+// long date, time; "t": time only). Older apps show the text, which then ends with the zone ("21:00 CET").
+function addSlotTime(message: MessageBuilder, slot: SlotTime, timeZone: string | null): void {
+  const sameDay = slot.start.slice(0, 8) === slot.end.slice(0, 8);
+  const endText = sameDay ? clock(compactToMs(slot.end)) : formatDatetime(slot.end);
+  if (!timeZone) {
+    message.add(`${formatDatetime(slot.start)} to ${endText}`);
+    return;
+  }
+  const start = wallToUtcMs(slot.start, timeZone);
+  const end = wallToUtcMs(slot.end, timeZone);
+  message
+    .time(formatDatetime(slot.start), start, "wDt")
+    .add(" to ")
+    .time(`${endText} ${zoneAt(timeZone, slot.end)}`, end, sameDay ? "t" : "wDt");
+}
+
+// The event message, with an optional line at the end saying what to pick.
+export function eventMessage(event: EventRecord, names: Names, hint?: string): MessageText {
+  const attendees = attendeeIds(event).map((id) => nameOf(names, id));
+  const attendeeLine = attendees.length > 0 ? attendees.join(", ") : "No RSVPs yet";
+  const message = new MessageBuilder();
+
+  if (event.slots.length === 1) {
+    message.add(`📅 ${event.title}\n`);
+    addSlotTime(message, event.slots[0], event.timeZone);
+  } else {
+    message.add(`📅 ${event.title}\n\nWhich times work? Tap the ones you can make.\n`);
+    for (const slot of event.slots) {
+      const by = slot.suggestedBy === null ? "" : ` (suggested by ${nameOf(names, slot.suggestedBy)})`;
+      const voters = slot.voters.length > 0 ? `✅ ${slot.voters.map((v) => nameOf(names, v.userId)).join(", ")}` : "No one yet";
+      message.add("\n• ");
+      addSlotTime(message, slot, event.timeZone);
+      message.add(`${by}\n   ${voters}`);
+    }
+  }
+  message.add(`\n\nAttendees: ${attendeeLine}`);
+  if (hint) message.add(`\n\n${hint}`);
+  return message.done();
+}
+
+function slotLabel(event: EventRecord, slot: TimeSlot): string {
+  const when = shortWhen(slot.start, event.timeZone);
   const count = slot.voters.length;
-  return count > 0 ? `${shortDatetime(slot.start)} (${count} in)` : shortDatetime(slot.start);
+  return count > 0 ? `${when} (${count} in)` : when;
 }
 
-export function googleCalendarUrl(title: string, time: SlotTime, emails: string[]): string {
-  const dates = `${stripZ(time.start)}/${stripZ(time.end)}`;
+// Without a zone the times go as written, so Google Calendar opens them at that clock time in
+// whatever zone the reader's calendar uses. With a zone they go in UTC, so the calendar converts
+// them to the reader's zone.
+function calendarTime(dt: string, timeZone: string | null): string {
+  return timeZone ? `${msToCompact(wallToUtcMs(dt, timeZone))}Z` : stripZ(dt);
+}
+
+export function googleCalendarUrl(title: string, time: SlotTime, emails: string[], timeZone: string | null): string {
+  const dates = `${calendarTime(time.start, timeZone)}/${calendarTime(time.end, timeZone)}`;
   let url = `https://calendar.google.com/calendar/render?action=TEMPLATE&text=${encodeURIComponent(title)}&dates=${dates}`;
   if (emails.length > 0) url += `&add=${encodeURIComponent(emails.join(","))}`;
   return url;
@@ -558,12 +752,14 @@ export function googleCalendarUrl(title: string, time: SlotTime, emails: string[
 // The guests are the people who are in for that time.
 function slotCalendarUrl(event: EventRecord, slot: TimeSlot): string {
   const emails = slot.voters.flatMap((v) => (v.email ? [v.email] : []));
-  return googleCalendarUrl(event.title, slot, emails);
+  return googleCalendarUrl(event.title, slot, emails, event.timeZone);
 }
 
 export function eventKeyboard(event: EventRecord): Keyboard {
   const emailButton: InlineKeyboardButton = { text: "Set your email", url: `https://t.me/${BOT_USERNAME}?start=set_email` };
-  const canSuggest = event.slots.length < MAX_SLOTS;
+  // Everyone sees it; only the organizer gets past it.
+  const editButton: InlineKeyboardButton = { text: "Edit", callback_data: `e:${event.id}` };
+  const canSuggest = !isFull(event);
 
   if (event.slots.length === 1) {
     const slot = event.slots[0];
@@ -572,16 +768,17 @@ export function eventKeyboard(event: EventRecord): Keyboard {
         { text: "I'm in", callback_data: `y:${event.id}:${slot.id}` },
         { text: "I'm out", callback_data: `n:${event.id}` },
       ],
-      ...(canSuggest ? [[{ text: "Suggest another time", callback_data: `s:${event.id}` }]] : []),
+      [...(canSuggest ? [{ text: "Suggest another time", callback_data: `s:${event.id}` }] : []), editButton],
       [{ text: "Save to Google Calendar", url: slotCalendarUrl(event, slot) }, emailButton],
     ];
   }
 
   return [
-    ...event.slots.map((slot) => [{ text: slotLabel(slot), callback_data: `t:${event.id}:${slot.id}` }]),
+    ...event.slots.map((slot) => [{ text: slotLabel(event, slot), callback_data: `t:${event.id}:${slot.id}` }]),
     [
       { text: "I'm out", callback_data: `n:${event.id}` },
       ...(canSuggest ? [{ text: "Suggest a time", callback_data: `s:${event.id}` }] : []),
+      editButton,
     ],
     [{ text: "Save to Google Calendar", callback_data: `c:${event.id}` }, emailButton],
   ];
@@ -590,12 +787,12 @@ export function eventKeyboard(event: EventRecord): Keyboard {
 // One Google Calendar link per time, for the calendar choice and the organizer's notice.
 export function calendarKeyboard(event: EventRecord): Keyboard {
   if (event.slots.length === 1) return [[{ text: "Save to Google Calendar", url: slotCalendarUrl(event, event.slots[0]) }]];
-  return event.slots.map((slot) => [{ text: `📅 ${slotLabel(slot)}`, url: slotCalendarUrl(event, slot) }]);
+  return event.slots.map((slot) => [{ text: `📅 ${slotLabel(event, slot)}`, url: slotCalendarUrl(event, slot) }]);
 }
 
 export function joinedNotice(event: EventRecord, slot: TimeSlot, attendeeName: string): string {
   if (event.slots.length === 1) return `${attendeeName} has joined your event "${event.title}". Send it out if you're done.`;
-  return `${attendeeName} is in for ${shortDatetime(slot.start)} at your event "${event.title}". Send it out if you're done.`;
+  return `${attendeeName} is in for ${shortWhen(slot.start, event.timeZone)} at your event "${event.title}". Send it out if you're done.`;
 }
 
 // --- Time picker and calendar choice ---
@@ -607,10 +804,15 @@ export interface View {
   keyboard: Keyboard;
 }
 
+// Today where the event is: in its zone, or at home when it has none.
+function eventToday(event: EventRecord, now: number): number {
+  return dayToMs(todayDay(now, event.timeZone ?? HOME_TIME_ZONE));
+}
+
 // Starts a few days before the first time so the event's own days are in view, never before today.
 export function pickerStartDay(event: EventRecord, around?: string, now = Date.now()): string {
-  const today = dayToMs(todayDay(now));
-  const anchor = around ?? event.slots[0]?.start ?? todayDay(now);
+  const today = eventToday(event, now);
+  const anchor = around ?? event.slots[0]?.start ?? msToDay(today);
   return msToDay(Math.max(today, dayToMs(anchor) - 3 * DAY_MS));
 }
 
@@ -619,7 +821,7 @@ function cancelButton(event: EventRecord): InlineKeyboardButton {
 }
 
 export function dayPickerView(event: EventRecord, from: string, now = Date.now()): View {
-  const today = dayToMs(todayDay(now));
+  const today = eventToday(event, now);
   const start = Math.max(dayToMs(from), today);
   const taken = new Set(event.slots.map((s) => s.start.slice(0, 8)));
   const days = Array.from({ length: 7 }, (_, i) => start + i * DAY_MS);
@@ -635,22 +837,21 @@ export function dayPickerView(event: EventRecord, from: string, now = Date.now()
   const marked = days.some((ms) => taken.has(msToDay(ms))) ? " Days with a • already have a time." : "";
   return {
     hint: `🕒 New time: pick a day (${shortDay(days[0])} to ${shortDay(days[6])}).${marked}`,
-    keyboard: [buttons.slice(0, 4), buttons.slice(4), nav, [cancelButton(event)]],
+    keyboard: [...inRows(buttons, 4), nav, [cancelButton(event)]],
   };
 }
 
 export function hourPickerView(event: EventRecord, day: string, now = Date.now()): View {
   const hours = Array.from({ length: 24 }, (_, h) => ({ text: `${pad2(h)}:00`, callback_data: `ph:${event.id}:${day}:${pad2(h)}` }));
-  const rows: Keyboard = [];
-  for (let i = 0; i < hours.length; i += 4) rows.push(hours.slice(i, i + 4));
+  const rows = inRows(hours, 4);
   rows.push([{ text: "◀ Other day", callback_data: `pw:${event.id}:${pickerStartDay(event, day, now)}` }, cancelButton(event)]);
-  return { hint: `🕒 New time on ${formatDay(day)}: pick the hour.`, keyboard: rows };
+  return { hint: `🕒 New time on ${formatDay(day)}: pick the hour${pickerZone(day, event.timeZone)}.`, keyboard: rows };
 }
 
 export function minutePickerView(event: EventRecord, day: string, hour: number): View {
   const hh = pad2(hour);
   return {
-    hint: `🕒 New time on ${formatDay(day)}: pick the minutes.`,
+    hint: `🕒 New time on ${formatDay(day)}: pick the minutes${pickerZone(day, event.timeZone)}.`,
     keyboard: [
       [0, 15, 30, 45].map((m) => ({ text: `${hh}:${pad2(m)}`, callback_data: `pm:${event.id}:${day}:${hh}${pad2(m)}` })),
       [{ text: "◀ Other hour", callback_data: `pd:${event.id}:${day}` }, cancelButton(event)],
@@ -662,6 +863,37 @@ export function calendarView(event: EventRecord): View {
   return {
     hint: "📅 Pick the time to save. The people who are in for it are added as guests.",
     keyboard: [...calendarKeyboard(event), [{ text: "◀ Back", callback_data: `x:${event.id}` }]],
+  };
+}
+
+// --- Editing (organizer only) ---
+
+export function editView(event: EventRecord): View {
+  return {
+    hint: "✏️ Editing. Tap a time to remove it, with its votes.",
+    keyboard: [
+      ...event.slots.map((slot) => [{ text: `✕ ${shortWhen(slot.start, event.timeZone)}`, callback_data: `er:${event.id}:${slot.id}` }]),
+      [
+        ...(isFull(event) ? [] : [{ text: "Add a time", callback_data: `s:${event.id}` }]),
+        { text: `Time zone: ${event.timeZone ? zoneLabel(event, event.timeZone) : "none"}`, callback_data: `ez:${event.id}` },
+      ],
+      [{ text: "◀ Done", callback_data: `x:${event.id}` }],
+    ],
+  };
+}
+
+export function zoneView(event: EventRecord): View {
+  const pick = (timeZone: string | null, text: string) => ({
+    text: timeZone === event.timeZone ? `✓ ${text}` : text,
+    callback_data: `zs:${event.id}:${timeZone ?? "-"}`,
+  });
+  const first = clock(compactToMs(event.slots[0].start));
+  return {
+    hint: `🌐 Pick the time zone for these times. ${first} stays ${first}, in the zone you pick.`,
+    keyboard: [
+      ...inRows([pick(null, "No zone"), ...EDIT_TIME_ZONES.map((tz) => pick(tz, zoneLabel(event, tz)))], 2),
+      [{ text: "◀ Back", callback_data: `e:${event.id}` }],
+    ],
   };
 }
 
@@ -695,8 +927,8 @@ async function refreshEventMessage(
   if (!event) return null;
   const names = await userNames(telegram, peopleIn(event));
   const shown = view?.(event);
-  const text = shown ? `${eventText(event, names)}\n\n${shown.hint}` : eventText(event, names);
-  await telegram.editMessageText(inlineMessageId, text, { inline_keyboard: shown ? shown.keyboard : eventKeyboard(event) });
+  const message = eventMessage(event, names, shown?.hint);
+  await telegram.editMessageText(inlineMessageId, message.text, { inline_keyboard: shown ? shown.keyboard : eventKeyboard(event) }, message.entities);
   return event;
 }
 
@@ -714,6 +946,8 @@ async function notifyOrganizer(telegram: TelegramClient, event: EventRecord, slo
 const EMAIL_PROMPT = "Reply to this message with your email address (e.g. you@example.com).";
 const NO_EMAIL_ALERT = "Please set your email first! Tap \"Set email\" below to DM me.";
 const GONE_TEXT = "I can't find that event anymore.";
+const GONE_TIME_TEXT = "That time is no longer on the list.";
+const ONLY_TIME_TEXT = "An event needs at least one time. Add the new time first, then remove this one.";
 
 export function isValidEmail(email: string): boolean {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
@@ -797,18 +1031,20 @@ async function handleInlineQuery(query: TelegramInlineQuery, telegram: TelegramC
   }
 
   try {
-    const { title, times } = await parseEventWithAI(ai, query.query);
+    const { title, times, timeZone } = await parseEventWithAI(ai, query.query);
     // Stored now because the buttons only carry the event id. Unsent drafts are cleaned up later.
-    const event = await store.createEvent(query.from.id, title, times);
+    const event = await store.createEvent(query.from.id, title, times, timeZone);
     const names: Names = new Map([[query.from.id, query.from.first_name ?? "Unknown"]]);
+    const message = eventMessage(event, names);
 
     const result: InlineQueryResultArticle = {
       type: "article",
       id: event.id,
       title: event.title,
-      description: event.slots.map((s) => shortDatetime(s.start)).join(" or "),
+      description: event.slots.map((s) => shortWhen(s.start, event.timeZone)).join(" or "),
       input_message_content: {
-        message_text: eventText(event, names),
+        message_text: message.text,
+        entities: message.entities,
       },
       reply_markup: {
         inline_keyboard: eventKeyboard(event),
@@ -840,76 +1076,50 @@ async function handleChosenInlineResult(result: TelegramChosenInlineResult, stor
   await store.linkInlineMessage(result.result_id, result.inline_message_id);
 }
 
+// One button tap. show redraws the message (with a view, the buttons show that view instead of the
+// usual ones) and answers the tap; reply only answers it. An alert needs OK to close.
+interface Tap {
+  from: TelegramUser;
+  event: EventRecord;
+  show(view?: (event: EventRecord) => View, text?: string, alert?: boolean): Promise<EventRecord | null>;
+  reply(text?: string, alert?: boolean): Promise<void>;
+}
+
 // "I'm in" (mode "in") or a tap on one of several times (mode "toggle").
-async function vote(
-  telegram: TelegramClient,
-  store: Store,
-  queryId: string,
-  from: TelegramUser,
-  inlineMessageId: string,
-  event: EventRecord,
-  slotId: number,
-  mode: "in" | "toggle",
-): Promise<void> {
+async function vote(tap: Tap, telegram: TelegramClient, store: Store, slotId: number, mode: "in" | "toggle") {
+  const { from, event } = tap;
   const slot = event.slots.find((s) => s.id === slotId);
-  if (!slot) {
-    await telegram.answerCallbackQuery(queryId, "That time is no longer on the list.", true);
-    return;
-  }
-  const label = event.slots.length === 1 ? "" : ` for ${shortDatetime(slot.start)}`;
+  if (!slot) return tap.reply(GONE_TIME_TEXT, true);
+  const label = event.slots.length === 1 ? "" : ` for ${shortWhen(slot.start, event.timeZone)}`;
   const alreadyIn = slot.voters.some((v) => v.userId === from.id);
 
   if (alreadyIn && mode === "toggle") {
     await store.removeVote(slot.id, from.id);
-    await refreshEventMessage(telegram, store, event.id, inlineMessageId);
-    await telegram.answerCallbackQuery(queryId, `You're out${label}`);
-    return;
+    return tap.show(undefined, `You're out${label}`);
   }
-
   if (!alreadyIn) {
-    const user = await store.getUser(from.id);
-    if (!user?.email) {
-      await telegram.answerCallbackQuery(queryId, NO_EMAIL_ALERT, true);
-      return;
-    }
+    if (!(await store.getUser(from.id))?.email) return tap.reply(NO_EMAIL_ALERT, true);
     await store.addVote(slot.id, from.id);
   }
-  const updated = await refreshEventMessage(telegram, store, event.id, inlineMessageId);
+  const updated = await tap.show(undefined, `You're in${label}!`);
   if (!alreadyIn && updated) await notifyOrganizer(telegram, updated, slot.id, from);
-  await telegram.answerCallbackQuery(queryId, `You're in${label}!`);
 }
 
 // The last picker tap: adds the time, counts the person in for it, and puts the usual buttons back.
-async function suggestTime(
-  telegram: TelegramClient,
-  store: Store,
-  queryId: string,
-  from: TelegramUser,
-  inlineMessageId: string,
-  event: EventRecord,
-  day: string,
-  hour: number,
-  minute: number,
-): Promise<void> {
+async function suggestTime(tap: Tap, store: Store, day: string, hour: number, minute: number) {
+  const { from, event } = tap;
   const start = msToCompact(dayToMs(day) + (hour * 60 + minute) * 60_000);
   const isNew = !event.slots.some((s) => s.start === start);
-  if (isNew && event.slots.length >= MAX_SLOTS) {
-    await refreshEventMessage(telegram, store, event.id, inlineMessageId);
-    await telegram.answerCallbackQuery(queryId, FULL_TEXT, true);
-    return;
-  }
+  if (isNew && isFull(event)) return tap.show(undefined, FULL_TEXT, true);
+
   const time = { start, end: msToCompact(compactToMs(start) + slotDurationMs(event.slots[0])) };
   const { slotId } = await store.addSlot(event.id, time, from.id);
   const email = (await store.getUser(from.id))?.email;
   if (email) await store.addVote(slotId, from.id);
-  await refreshEventMessage(telegram, store, event.id, inlineMessageId);
 
-  const when = shortDatetime(start);
-  if (!email) {
-    await telegram.answerCallbackQuery(queryId, `Added ${when}. Set your email to join it.`, true);
-    return;
-  }
-  await telegram.answerCallbackQuery(queryId, isNew ? `Added ${when}, you're in for it!` : `You're in for ${when}!`);
+  const when = shortWhen(start, event.timeZone);
+  if (!email) return tap.show(undefined, `Added ${when}. Set your email to join it.`, true);
+  return tap.show(undefined, isNew ? `Added ${when}, you're in for it!` : `You're in for ${when}!`);
 }
 
 // Messages sent before time slots existed turn into a stored event on their first tap.
@@ -921,61 +1131,79 @@ async function resolveCallback(callback: Callback, inlineMessageId: string, stor
   return { action: "y", eventId, slotId: event.slots[0].id };
 }
 
-async function handleCallbackQuery(callbackQuery: TelegramCallbackQuery, telegram: TelegramClient, store: Store): Promise<void> {
-  const { id: queryId, from, inline_message_id: inlineMessageId, data } = callbackQuery;
-  const parsed = data ? parseCallback(data) : null;
+// Everyone sees the same buttons, so anyone can tap these; only the organizer gets past the check.
+const ORGANIZER_ACTIONS: ReadonlySet<Callback["action"]> = new Set(["e", "ez", "er", "zs"]);
 
-  if (!parsed || !inlineMessageId) {
-    await telegram.answerCallbackQuery(queryId, "Something went wrong.", true);
-    return;
-  }
+async function handleCallbackQuery(callbackQuery: TelegramCallbackQuery, telegram: TelegramClient, store: Store) {
+  const { id: queryId, from, inline_message_id: inlineMessageId, data } = callbackQuery;
+  const reply = (text?: string, alert?: boolean) => telegram.answerCallbackQuery(queryId, text, alert);
+  const parsed = data ? parseCallback(data) : null;
+  if (!parsed || !inlineMessageId) return reply("Something went wrong.", true);
 
   const callback = await resolveCallback(parsed, inlineMessageId, store);
   const event = await store.getEvent(callback.eventId);
-  if (!event) {
-    await telegram.answerCallbackQuery(queryId, GONE_TEXT, true);
-    return;
-  }
+  if (!event) return reply(GONE_TEXT, true);
   if (!event.inlineMessageId) await store.linkInlineMessage(event.id, inlineMessageId);
 
-  const show = async (view?: (event: EventRecord) => View) => {
-    await refreshEventMessage(telegram, store, event.id, inlineMessageId, view);
-    await telegram.answerCallbackQuery(queryId);
+  const tap: Tap = {
+    from,
+    event,
+    reply,
+    async show(view, text, alert) {
+      const updated = await refreshEventMessage(telegram, store, event.id, inlineMessageId, view);
+      await reply(text, alert);
+      return updated;
+    },
   };
+
+  if (ORGANIZER_ACTIONS.has(callback.action) && from.id !== event.organizerId) {
+    const names = await userNames(telegram, [event.organizerId]);
+    return reply(`Only ${nameOf(names, event.organizerId)} can edit this event.`, true);
+  }
 
   switch (callback.action) {
     case "y":
     case "t":
-      return vote(telegram, store, queryId, from, inlineMessageId, event, callback.slotId, callback.action === "y" ? "in" : "toggle");
+      return vote(tap, telegram, store, callback.slotId, callback.action === "y" ? "in" : "toggle");
     case "n":
       await store.removeAllVotes(event.id, from.id);
-      await refreshEventMessage(telegram, store, event.id, inlineMessageId);
-      await telegram.answerCallbackQuery(queryId, "You're out");
-      return;
+      return tap.show(undefined, "You're out");
     case "s":
-      if (event.slots.length >= MAX_SLOTS) {
-        await telegram.answerCallbackQuery(queryId, FULL_TEXT, true);
-        return;
-      }
-      return show((e) => dayPickerView(e, pickerStartDay(e)));
+      return isFull(event) ? reply(FULL_TEXT, true) : tap.show((e) => dayPickerView(e, pickerStartDay(e)));
     case "pw": {
       const { day } = callback;
-      return show((e) => dayPickerView(e, day));
+      return tap.show((e) => dayPickerView(e, day));
     }
     case "pd": {
       const { day } = callback;
-      return show((e) => hourPickerView(e, day));
+      return tap.show((e) => hourPickerView(e, day));
     }
     case "ph": {
       const { day, hour } = callback;
-      return show((e) => minutePickerView(e, day, hour));
+      return tap.show((e) => minutePickerView(e, day, hour));
     }
     case "pm":
-      return suggestTime(telegram, store, queryId, from, inlineMessageId, event, callback.day, callback.hour, callback.minute);
+      return suggestTime(tap, store, callback.day, callback.hour, callback.minute);
     case "c":
-      return show(calendarView);
+      return tap.show(calendarView);
     case "x":
-      return show();
+      return tap.show();
+    case "e":
+      return tap.show(editView);
+    case "ez":
+      return tap.show(zoneView);
+    case "er": {
+      const slot = event.slots.find((s) => s.id === callback.slotId);
+      if (!slot) return tap.show(editView, GONE_TIME_TEXT, true);
+      if (event.slots.length === 1) return reply(ONLY_TIME_TEXT, true);
+      await store.removeSlot(event.id, slot.id);
+      return tap.show(editView, `Removed ${shortWhen(slot.start, event.timeZone)}`);
+    }
+    case "zs": {
+      const { timeZone } = callback;
+      await store.setTimeZone(event.id, timeZone);
+      return tap.show(editView, timeZone ? `Times are now in ${zoneLabel(event, timeZone)}.` : "Times now have no zone.");
+    }
   }
 }
 

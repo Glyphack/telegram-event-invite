@@ -21,6 +21,25 @@ the people who are in for that time as guests.
 
 Everything happens on the message in the group. While someone is picking, everyone sees the picker buttons.
 
+### Editing
+
+Only the organizer can edit. Everyone sees the `Edit` button (Telegram shows everyone the same buttons), and anyone
+else who taps it gets a pop-up saying only the organizer can edit. `Edit` turns the buttons into: one button per
+time to remove it (with its votes; the last time can't be removed), `Add a time` (the same picker as
+`Suggest a time`), and `Time zone`, a short list of zones plus `No zone` (`EDIT_TIME_ZONES` in `src/index.ts`).
+Changing the zone keeps the clock times: 19:00 stays 19:00, in the new zone. Moving a time is adding the new one
+and removing the old one.
+
+### Time zones
+
+Times stay as written. `@tinyinvitebot dinner saturday at 8` is 8 o'clock with no zone: the message says 20:00, and
+the Google Calendar link opens at 20:00 in whatever zone your calendar uses.
+
+Name a zone or place to pin the time to it, like `@tinyinvitebot call friday 7pm London time`. Then the message
+shows every reader the time in their own zone, using Telegram's date and time formatting (Telegram apps too old for
+that show `19:00 to 20:00 GMT`). Buttons, pop-ups and the time picker can't differ per reader, so they name the
+zone (`Fri 18 Dec 19:00 GMT`), and Google Calendar links convert the time to each reader's zone.
+
 ## Setup
 
 Create a bot with [BotFather](https://t.me/BotFather).

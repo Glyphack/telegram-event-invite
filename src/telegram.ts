@@ -51,6 +51,16 @@ export interface TelegramUpdate {
   chosen_inline_result?: TelegramChosenInlineResult;
 }
 
+// Only the entity types the bot sends. date_time shows unix_time in each reader's own time zone
+// and language; Telegram apps too old to know it show the text as written.
+export interface MessageEntity {
+  type: "date_time";
+  offset: number; // in UTF-16 code units, like JavaScript string indexes
+  length: number;
+  unix_time: number;
+  date_time_format?: string;
+}
+
 export interface InlineKeyboardButton {
   text: string;
   url?: string;
@@ -70,7 +80,7 @@ export interface InlineQueryResultArticle {
   id: string;
   title: string;
   description?: string;
-  input_message_content: { message_text: string };
+  input_message_content: { message_text: string; entities?: MessageEntity[] };
   reply_markup?: { inline_keyboard: InlineKeyboardButton[][] };
 }
 
@@ -107,11 +117,12 @@ export class TelegramClient {
     inlineMessageId: string,
     text: string,
     replyMarkup?: { inline_keyboard: InlineKeyboardButton[][] },
+    entities?: MessageEntity[],
   ): Promise<void> {
     await fetch(`${API_BASE}${this.token}/editMessageText`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ inline_message_id: inlineMessageId, text, reply_markup: replyMarkup }),
+      body: JSON.stringify({ inline_message_id: inlineMessageId, text, reply_markup: replyMarkup, entities }),
     });
   }
 
